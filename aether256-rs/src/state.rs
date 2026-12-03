@@ -1,12 +1,17 @@
 //! Canonical bitslice state representation, SWAR bit-packing, compile-time LFSR constants,
-//! and constant-time memory utilities for Aether-256 v0.5.
+//! and constant-time memory utilities for Aether-256 v1.0.0.
 
 use core::hint::black_box;
 use core::ptr::write_volatile;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-/// Default round count for Aether-256 v0.5.
+/// Default round count for Aether-256 v1.0.0.
 pub const DEFAULT_ROUNDS: usize = 36;
+
+/// Total number of 256-bit states in an expanded key schedule:
+/// `0..=36` effective data round keys (`KS[r] XOR DATA_ROUND_CONSTANTS[r]`),
+/// plus `37` (`rk_tw0`) and `38` (`rk_tw1`) for 2-round keyed nonlinear tweak whitening.
+pub const KEY_SCHEDULE_WORDS: usize = DEFAULT_ROUNDS + 3;
 
 /// Mask for lanes x in {0, 1} injected with the round tweak each round (128 bits).
 pub const INJ_MASK: u64 = 0x0000_0000_FFFF_FFFF;
@@ -21,6 +26,9 @@ pub const LANE_MASKS: [u64; 4] = [
 
 /// Four 64-bit bit-planes stored in canonical MSB-to-LSB order: `[r3, r2, r1, r0]`.
 pub type State = [u64; 4];
+
+/// Complete expanded key schedule for Aether-256 v1.0.0 (`39` 256-bit states).
+pub type RoundKeys = [State; KEY_SCHEDULE_WORDS];
 
 /// Branchless SWAR extraction of plane bit `p` (0..4) from 16 packed little-endian nibbles in `w`.
 #[inline(always)]
@@ -106,28 +114,56 @@ const fn lfsr_step(lfsr: u16) -> u16 {
     (lfsr >> 1) ^ (0xB400 & mask)
 }
 
-/// Precompute all 40 asymmetric round constants (4 whitening + 36 key-schedule rounds) at compile time.
-const fn generate_round_constants() -> [State; 40] {
-    let mut rcs = [[0u64; 4]; 40];
+/// Precompute all 79 full 256-bit (4-lane) asymmetric round constants at compile time
+/// from the maximal-length 16-bit Galois LFSR (`1,264` steps << `65,535` period):
+/// - `0..40`: `ROUND_CONSTANTS` (4 key-schedule whitening + 36 body steps)
+/// - `40..77`: `DATA_ROUND_CONSTANTS` (36 data rounds + final whitening)
+/// - `77..79`: `TWEAK_WHITEN_CONSTANTS` (2 keyed tweak-whitening subkey steps)
+const fn generate_all_constants() -> [State; 79] {
+    let mut all = [[0u64; 4]; 79];
     let mut lfsr: u16 = 0x0001;
     let mut idx = 0usize;
-    while idx < 40 {
-        let w0 = lfsr as u64;
-        lfsr = lfsr_step(lfsr);
-        let w1 = lfsr as u64;
-        lfsr = lfsr_step(lfsr);
-        let w2 = lfsr as u64;
-        lfsr = lfsr_step(lfsr);
-        let w3 = lfsr as u64;
-        lfsr = lfsr_step(lfsr);
-        rcs[idx] = [w3, w2, w1, w0];
+    while idx < 79 {
+        let mut words = [0u64; 4];
+        let mut p = 0usize;
+        while p < 4 {
+            let l0 = lfsr as u64;
+            lfsr = lfsr_step(lfsr);
+            let l1 = lfsr as u64;
+            lfsr = lfsr_step(lfsr);
+            let l2 = lfsr as u64;
+            lfsr = lfsr_step(lfsr);
+            let l3 = lfsr as u64;
+            lfsr = lfsr_step(lfsr);
+            words[p] = l0 | (l1 << 16) | (l2 << 32) | (l3 << 48);
+            p += 1;
+        }
+        all[idx] = [words[3], words[2], words[1], words[0]];
         idx += 1;
     }
-    rcs
+    all
 }
 
-/// 40 precomputed asymmetric round constants placed in lane x=0 (`[r3, r2, r1, r0]`).
-pub const ROUND_CONSTANTS: [State; 40] = generate_round_constants();
+const ALL_CONSTANTS: [State; 79] = generate_all_constants();
+
+const fn slice_constants<const N: usize>(offset: usize) -> [State; N] {
+    let mut out = [[0u64; 4]; N];
+    let mut i = 0usize;
+    while i < N {
+        out[i] = ALL_CONSTANTS[offset + i];
+        i += 1;
+    }
+    out
+}
+
+/// 40 precomputed full 256-bit (4-lane) key-schedule round constants (`[r3, r2, r1, r0]`).
+pub const ROUND_CONSTANTS: [State; 40] = slice_constants::<40>(0);
+
+/// 37 precomputed full 256-bit (4-lane) direct data-path round constants (`0..=36`).
+pub const DATA_ROUND_CONSTANTS: [State; 37] = slice_constants::<37>(40);
+
+/// 2 precomputed full 256-bit (4-lane) tweak-whitening subkey derivation constants.
+pub const TWEAK_WHITEN_CONSTANTS: [State; 2] = slice_constants::<2>(77);
 
 /// Constant-time equality check over equal-length byte slices.
 #[inline(never)]

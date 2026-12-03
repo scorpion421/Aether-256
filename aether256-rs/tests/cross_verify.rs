@@ -1,15 +1,23 @@
-//! Exhaustive mathematical, functional, and cross-backend verification for Aether-256 v0.5.
+//! Exhaustive mathematical, functional, and cross-backend verification for Aether-256 v1.0.0.
+
+use std::sync::Mutex;
 
 use aether256::scalar;
 use aether256::siv::{
     ctr_crypt_with_backend, resolve_backend, AetherSiv256, AetherSivStreamDecryptor,
     AetherSivStreamEncryptor, Backend, Error,
 };
-use aether256::state::{bytes_to_state, state_to_bytes, ROUND_CONSTANTS};
+use aether256::state::{
+    bytes_to_state, state_to_bytes, xor_state, DATA_ROUND_CONSTANTS, DEFAULT_ROUNDS,
+    ROUND_CONSTANTS,
+};
 use aether256::wide::AetherWide256;
 
 #[cfg(target_arch = "x86_64")]
 use aether256::{simd_avx2, simd_avx512, simd_avx512_gfni};
+
+/// Serializes tests that mutate the process-global thread pool (`set_max_threads`, `shutdown_pool`).
+static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct XorShift64(u64);
 
@@ -45,7 +53,7 @@ fn hex_to_32(s: &str) -> [u8; 32] {
 }
 
 #[test]
-fn test_frozen_v05_block_vectors() {
+fn test_official_v10_block_vectors() {
     let zero = [0u8; 32];
     let mut pt_bit0 = [0u8; 32];
     pt_bit0[0] = 0x01;
@@ -69,35 +77,35 @@ fn test_frozen_v05_block_vectors() {
             zero,
             zero,
             zero,
-            hex_to_32("d3c0a601ef164713a54aadf5f8dd756e77c23b1614eb5501bdf162377cfc9571"),
+            hex_to_32("272432af5cbb3c348c9bd36f08aaf2351f7d73fc574d1c8ab69fe8ca8f2df508"),
         ),
         (
             "TV2",
             inc_k,
             inc_t,
             inc_p,
-            hex_to_32("f07db53c1ebc2c47e4d75ffb23a7346aa76fb7171d8a8443e6c5a53108eae3da"),
+            hex_to_32("ddecbba941245a17fee743db6dc4c5a5c110c60819291c4c9c24eda7387374a4"),
         ),
         (
             "TV3",
             zero,
             zero,
             pt_bit0,
-            hex_to_32("91cad0c57b15ca1d8d71df15509a25114d6d82527e675a9f84e14c9ca87c5c4f"),
+            hex_to_32("704da57ec2ea2211ee5d5bb83e2c9c7716a6658638a3a247c812c3c092f06b47"),
         ),
         (
             "TV4",
             key_bit0,
             zero,
             zero,
-            hex_to_32("74d353732564fbdf22b8b0727724ad3af32f610219e5dae3d53a21d5abb12633"),
+            hex_to_32("c9a406ec2969c2467a9f524546a3abeac7c90282a09837e7922b17cb403d3e45"),
         ),
         (
             "TV5",
             zero,
             twk_bit0,
             zero,
-            hex_to_32("4efbcecf80c346ddd7ab00d6a4ecb8f379102997f8a48bfe738e65f88d001bfd"),
+            hex_to_32("be7c1117871f5c5860eb3afe0bc7d0d0d1fa9630b25e3ce92632480d00e08c24"),
         ),
     ];
 
@@ -110,17 +118,17 @@ fn test_frozen_v05_block_vectors() {
 }
 
 #[test]
-fn test_frozen_v05_siv_vector_across_backends() {
+fn test_official_v10_siv_vector_across_backends() {
     let mut k = [0u8; 32];
     let mut n = [0u8; 32];
     for i in 0..32 {
         k[i] = i as u8;
         n[i] = (0x80 + i) as u8;
     }
-    let ad = b"Aether-256-v0.5-AD";
-    let pt = b"Deterministic SIV payload for v0.5 reference verification.";
-    let expected_ct = hex_to_bytes("074757dbd680555720d839b543673202f8b42f26334fbb1d7917226e0a32cbc044e06b49d3741d3c24027a2028b8824a419cdd0dcdb7cb156fcd");
-    let expected_tag = hex_to_32("27ef8930fd52b52bd5503567e08244011120f8f12c9205e94097bfb74b3d8664");
+    let ad = b"Aether-256-v1.0.0-AD";
+    let pt = b"Deterministic SIV payload for v1.0.0 reference verification.";
+    let expected_ct = hex_to_bytes("41bcf79e186961fd9118a7a6141fec3dd3fa4bc120acb40f908ea4d8596d120db9ee1a3a62552e6fbe137335e9447ecf2c57bca41db9c6a43122d935");
+    let expected_tag = hex_to_32("7c7c413b341b88d97f440d7c541d121e42c3e656d7f5de52a6849db6c569da19");
 
     let ctx = AetherSiv256::new(&k);
     for backend in [
@@ -153,10 +161,20 @@ fn test_packing_and_key_tweak_invertibility() {
         assert_eq!(scalar::inv_tweak_step(tw_next), st, "tweak_step inverse failed");
 
         let rks = scalar::expand_key(&blk);
-        let mut cur = rks[36];
+        let tw_w = scalar::tweak_whiten(st, rks[DEFAULT_ROUNDS + 1], rks[DEFAULT_ROUNDS + 2]);
+        assert_eq!(
+            scalar::inv_tweak_whiten(tw_w, rks[DEFAULT_ROUNDS + 1], rks[DEFAULT_ROUNDS + 2]),
+            st,
+            "tweak_whiten inverse failed"
+        );
+        let mut cur = xor_state(rks[36], DATA_ROUND_CONSTANTS[36]);
         for r in (1..=36).rev() {
             cur = scalar::inv_key_step(cur, ROUND_CONSTANTS[3 + r], r);
-            assert_eq!(cur, rks[r - 1], "inv_key_step failed at round {r}");
+            assert_eq!(
+                cur,
+                xor_state(rks[r - 1], DATA_ROUND_CONSTANTS[r - 1]),
+                "inv_key_step failed at round {r}"
+            );
         }
         for w in (0..4).rev() {
             cur = scalar::inv_key_step(cur, ROUND_CONSTANTS[w], w + 1);
@@ -255,15 +273,35 @@ fn test_simd_primitives_and_1000_blocks_parity() {
                 };
                 assert_eq!(&lo[..], &sc_cts[0..4], "AVX2 lo batch {batch} mismatch");
                 assert_eq!(&hi[..], &sc_cts[4..8], "AVX2 hi batch {batch} mismatch");
+                let dec_lo = unsafe {
+                    simd_avx2::decrypt_4x_avx2(
+                        &rks,
+                        (&tweaks[0..4]).try_into().unwrap(),
+                        &lo,
+                    )
+                };
+                let dec_hi = unsafe {
+                    simd_avx2::decrypt_4x_avx2(
+                        &rks,
+                        (&tweaks[4..8]).try_into().unwrap(),
+                        &hi,
+                    )
+                };
+                assert_eq!(&dec_lo[..], &pts[0..4], "AVX2 decrypt lo batch {batch} mismatch");
+                assert_eq!(&dec_hi[..], &pts[4..8], "AVX2 decrypt hi batch {batch} mismatch");
             }
 
             if has_avx512 {
                 let z = unsafe { simd_avx512::encrypt_8x_avx512(&rks, &tweaks, &pts) };
                 assert_eq!(z, sc_cts, "AVX-512 batch {batch} mismatch");
+                let zd = unsafe { simd_avx512::decrypt_8x_avx512(&rks, &tweaks, &z) };
+                assert_eq!(zd, pts, "AVX-512 decrypt batch {batch} mismatch");
             }
             if has_avx512_gfni {
                 let g = unsafe { simd_avx512_gfni::encrypt_8x_avx512_gfni(&rks, &tweaks, &pts) };
                 assert_eq!(g, sc_cts, "AVX-512+GFNI batch {batch} mismatch");
+                let gd = unsafe { simd_avx512_gfni::decrypt_8x_avx512_gfni(&rks, &tweaks, &g) };
+                assert_eq!(gd, pts, "AVX-512+GFNI decrypt batch {batch} mismatch");
             }
         }
 
@@ -282,6 +320,9 @@ fn test_simd_primitives_and_1000_blocks_parity() {
                 let g16 =
                     unsafe { simd_avx512_gfni::encrypt_16x_avx512_gfni(&rks, &tweaks16, &pts16) };
                 assert_eq!(g16, sc16, "AVX-512+GFNI 16x batch {batch} mismatch");
+                let gd16 =
+                    unsafe { simd_avx512_gfni::decrypt_16x_avx512_gfni(&rks, &tweaks16, &g16) };
+                assert_eq!(gd16, pts16, "AVX-512+GFNI 16x decrypt batch {batch} mismatch");
             }
         }
 
@@ -409,21 +450,21 @@ fn test_siv_stream_vectors_and_security_properties() {
     for (i, b) in base_nonce.iter_mut().enumerate() {
         *b = (0x80 + i) as u8;
     }
-    let stream_ad = b"Aether-Stream-v0.7";
+    let stream_ad = b"Aether-Stream-v1.0.0";
     let chunks: [&[u8]; 3] = [
         b"Chunk-0: ",
         b"Aether-SIV-256 streaming payload. ",
         b"Final.",
     ];
     let exp_cts = [
-        hex_to_bytes("bdb87246dfa231a4d7"),
-        hex_to_bytes("c4c58020f7f686f7885eace902f2e2340903ad6a54cea69d049a268e5a1f976a4d0d"),
-        hex_to_bytes("014667b390b0"),
+        hex_to_bytes("cdc1eb46a6dcfc7e1c"),
+        hex_to_bytes("d447e248bec715f35c2b7b973b204651895256591ec1d396621048f7de5597fe2cfa"),
+        hex_to_bytes("91e96e1302af"),
     ];
     let exp_tags = [
-        hex_to_32("4da132218205f6e3a690823672f85ca3825fc9338eca3b5e296ab1247d00acbb"),
-        hex_to_32("41f23620b73adb829061101f677321957ad7317de7b71309acec0a3a28f4beb3"),
-        hex_to_32("ba4bca480926bdceb85e3b7b7ca1c325abe4063d1f194edd96f7834a2cf5f79e"),
+        hex_to_32("36e04f5b7fcbdb3672fd74b01674fdc4a71db56b8bfd275439fa864e0c2cc142"),
+        hex_to_32("2cc66fe93507ccdfdb72d6dd21a7eca7b82f66f3d50e2946aa8886c3dca25825"),
+        hex_to_32("2309903e1648075166204308a5adff98181194c3ff47bd4afee607769763a953"),
     ];
 
     for backend in [
@@ -491,7 +532,7 @@ fn test_wide_vectors_boundaries_and_full_sector_avalanche() {
     for (i, b) in wide_pt.iter_mut().enumerate() {
         *b = i as u8;
     }
-    let expected_wide_ct = hex_to_bytes("09d907565a051278d661e1cb26faf3dcad3cbb1d51765feb9fa0fd09b59ad6cca9fab3f948ff947a4a80ff908a4aecffce4165035bc2a051785679c1095c4d2893");
+    let expected_wide_ct = hex_to_bytes("9c7000be029be016d618d5879988d6b0efd19cbd78fac2639f3d18d3fe06098e260c12314bb305d7fa9d346f42489d86050b0219c9f9cf17aaa33a0424719453ed");
 
     let wide = AetherWide256::new(&key);
     for backend in [
@@ -556,6 +597,7 @@ fn test_wide_vectors_boundaries_and_full_sector_avalanche() {
 
 #[test]
 fn test_multithreaded_parity_and_wide_sector_batches() {
+    let _pool_guard = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use aether256::parallel::{active_threads, set_max_threads};
 
     let mut rng = XorShift64(0xABCD_EF01_2345_6789);
@@ -682,6 +724,7 @@ fn test_multithreaded_parity_and_wide_sector_batches() {
 
 #[test]
 fn test_zero_copy_leaf_ad_pt_boundaries() {
+    let _pool_guard = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use aether256::parallel::set_max_threads;
 
     let mut rng = XorShift64(0x9876_5432_10FE_DCBA);
@@ -745,6 +788,7 @@ fn test_zero_copy_leaf_ad_pt_boundaries() {
 
 #[test]
 fn test_hardening_stream_finish_and_pool_shutdown() {
+    let _pool_guard = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use aether256::parallel::{set_max_threads, shutdown_pool};
     use aether256::siv::{ctr_crypt_in_place_from_block_with_backend, ctr_crypt_in_place_with_backend};
 

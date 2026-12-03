@@ -7,7 +7,8 @@ use crate::parallel::parallel_for_mut_chunks;
 use crate::scalar;
 #[cfg(feature = "alloc")]
 use crate::state::{ct_eq, zeroize_block_slice, zeroize_states};
-use crate::state::{zeroize_bytes, State, DEFAULT_ROUNDS};
+use crate::state::zeroize_bytes;
+pub(crate) use crate::state::RoundKeys;
 
 #[cfg(target_arch = "x86_64")]
 use crate::{simd_avx2, simd_avx512, simd_avx512_gfni};
@@ -143,8 +144,6 @@ pub enum Error {
     StreamNotFinished,
     InvalidLayout,
 }
-
-pub(crate) type RoundKeys = [State; DEFAULT_ROUNDS + 1];
 
 /// Pre-expanded domain-separated subkey context for Aether-SIV-256.
 #[cfg(feature = "alloc")]

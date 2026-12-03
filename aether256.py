@@ -1,6 +1,6 @@
-"""Aether-256 v0.5 reference implementation, nibble oracle, and Aether-SIV-256.
+"""Aether-256 v1.0.0 reference implementation, nibble oracle, Aether-SIV-256, and Aether-Wide-256.
 
-Design summary:
+Design summary (v1.0.0):
 - State: 256-bit 4x4x4 cube of 64 nibbles packed into 4 x 64-bit registers
   (r3, r2, r1, r0), idx(x, y, z) = 16*x + 4*y + z.
 - S-box (SubNibbles): Involutory normal-basis-conjugated GF(2^4) inversion S_nb2
@@ -10,24 +10,23 @@ Design summary:
 - Linear layer: Alternating ShiftY (even rounds) / ShiftZ (odd rounds) +
   involutory 4x4 MDS matrix H = had(1, alpha, alpha^2, alpha+alpha^2) over
   GF(2)[alpha]/(alpha^4 + alpha + 1) along the x-axis (branch number 5).
-- Key schedule (v0.4/v0.5): 4 full whitening rounds with strictly alternating
-  Shift_{w+1} (Z, Y, Z, Y) followed by direct bijective round keys RK[r] = KS[r]
-  (rank = 256/256, zero affine subspace deficit, zero telescoping sum, strict
-  alternation across all 40 KS rounds, opposite shift parity Shift_{r+1} vs data
-  round Shift_r, supports on-the-fly backward decryption key expansion).
-- Tweak schedule (v0.5): Partial-state 128-bit tweak injection into lanes
-  x in {0, 1} combined with branchless 64-cycle permutation `half_p64_lfsr`,
-  heterogeneous per-lane GF(2^4) multiplication (alpha, alpha^2, alpha^3, alpha^5),
-  and cross-lane 1-nibble LFSR feedback tap out[0] ^= out[60] (idx(3, 3, 0) = 60).
-  Breaks L^4 block-diagonality (L^4 off-block = 33 ones), yields squarefree Krylov
-  minpoly factors [(40, 1), (216, 1)] with exact d_min = 366503875925 = (2^40 - 1)/3
-  and primitive deg-216 factor of order 2^216 - 1, and preserves parity-aware TK1 R=36
-  lower bound >= 150 active S-boxes (differential trail weight >= 300).
-- Default round count: DEFAULT_ROUNDS = 36 (reported via differential trail
-  weight >= 2 * active_Sboxes without Markov independence claims).
-- Aether-SIV-256 (v0.4/v0.5): Separate domain-separated subkeys (LEAF, NODE, FINAL,
-  ROOT, ENC) with MRAE (nonce-misuse resistance) and CMT-4 explicitly marked as
-  design targets pending formal security reduction.
+- Round constants (v1.0.0): 79 full 256-bit (4-lane) asymmetric constants drawn from
+  the maximal-length 16-bit Galois LFSR (x^16 + x^14 + x^13 + x^11 + 1, 1,264 steps):
+  40 key-schedule constants (4 whitening + 36 rounds), 37 direct data-path round
+  constants (pre-XORed into RK[0..36]), and 2 tweak-whitening subkey constants.
+- Key schedule (v1.0.0): 4 full whitening rounds with strictly alternating
+  Shift_{w+1} (Z, Y, Z, Y) producing ks_base, branching into:
+  (1) 2 dedicated keyed tweak-whitening subkeys (rk_tw0, rk_tw1) via ShiftY/ShiftZ, and
+  (2) direct bijective data round keys RK[r] = KS[r] XOR DATA_RC[r] (rank 256/256).
+- Tweak schedule (v1.0.0): 2-round keyed nonlinear tweak whitening before Round 0
+  (adds >= 5 active S-boxes to any nonzero tweak difference before Round 0), followed
+  by partial-state 128-bit injection into lanes x in {0, 1}, branchless 64-cycle
+  permutation `half_p64_lfsr`, heterogeneous per-lane GF(2^4) multiplication
+  (alpha, alpha^2, alpha^3, alpha^5) with symmetric 5-XOR div_alpha inverse, and
+  invertible non-GF(16) cross-plane LFSR tap mat=(1, 3, 8, 5) at nibble 60 yielding a
+  primitive degree-256 minimal polynomial over GF(2) (exact maximal period 2^256 - 1,
+  zero proper GF(2)-invariant subspaces, zero GF(16)-scalar orbits).
+- Default round count: DEFAULT_ROUNDS = 36 (SK >= 360, TK1 >= 150, 4W+2TW+36R TK2 >= 245).
 """
 
 from __future__ import annotations
@@ -37,6 +36,7 @@ from typing import Sequence
 
 MASK64 = (1 << 64) - 1
 DEFAULT_ROUNDS = 36
+KEY_SCHEDULE_WORDS = DEFAULT_ROUNDS + 3
 
 # Lane masks for 16-bit x-lanes inside a 64-bit bitslice register
 LANE_MASKS = (
@@ -222,6 +222,12 @@ def mul_alpha(state: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
     return (r2, r1, r0 ^ r3, r3)
 
 
+def div_alpha(state: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Divide all 64 nibbles by alpha (multiply by alpha^-1 = alpha^14)."""
+    r3, r2, r1, r0 = state
+    return (r0, r3, r2, r1 ^ r0)
+
+
 def _swap16(w: int) -> int:
     return ((w & 0x0000FFFF0000FFFF) << 16) | ((w >> 16) & 0x0000FFFF0000FFFF)
 
@@ -260,40 +266,109 @@ def lfsr_step(lfsr: int) -> int:
     return lfsr
 
 
+def generate_all_constants() -> tuple[
+    list[tuple[int, int, int, int]],
+    list[tuple[int, int, int, int]],
+    list[tuple[int, int, int, int]],
+]:
+    """Generate all 79 full 256-bit (4-lane) v1.0.0 round constants from the 16-bit LFSR.
+
+    Returns (KS_RC[40], DATA_RC[37], TW_RC[2]).
+    """
+    lfsr = 0x0001
+    all_rcs: list[tuple[int, int, int, int]] = []
+    for _ in range(79):
+        words = []
+        for _p in range(4):
+            l0 = lfsr
+            lfsr = lfsr_step(lfsr)
+            l1 = lfsr
+            lfsr = lfsr_step(lfsr)
+            l2 = lfsr
+            lfsr = lfsr_step(lfsr)
+            l3 = lfsr
+            lfsr = lfsr_step(lfsr)
+            words.append(l0 | (l1 << 16) | (l2 << 32) | (l3 << 48))
+        all_rcs.append((words[3], words[2], words[1], words[0]))
+    return all_rcs[:40], all_rcs[40:77], all_rcs[77:79]
+
+
+ROUND_CONSTANTS, DATA_ROUND_CONSTANTS, TWEAK_WHITEN_CONSTANTS = generate_all_constants()
+
+
 def generate_round_constants(count: int) -> list[tuple[int, int, int, int]]:
-    """Generate `count` asymmetric round constants placed in lane x=0."""
+    """Return the first `count` full 256-bit key-schedule round constants (count <= 40)."""
+    if count <= 40:
+        return list(ROUND_CONSTANTS[:count])
     lfsr = 0x0001
     rcs: list[tuple[int, int, int, int]] = []
     for _ in range(count):
         words = []
-        for _k in range(4):
-            words.append(lfsr)
+        for _p in range(4):
+            l0 = lfsr
             lfsr = lfsr_step(lfsr)
-        # (r3, r2, r1, r0) in lane x=0 only
+            l1 = lfsr
+            lfsr = lfsr_step(lfsr)
+            l2 = lfsr
+            lfsr = lfsr_step(lfsr)
+            l3 = lfsr
+            lfsr = lfsr_step(lfsr)
+            words.append(l0 | (l1 << 16) | (l2 << 32) | (l3 << 48))
         rcs.append((words[3], words[2], words[1], words[0]))
     return rcs
 
 
 # ---------------------------------------------------------------------------
-# v0.4 Key Schedule (4 alternating whitening rounds + direct bijective RK_r)
+# v1.0.0 Key Schedule (4 whitening + branched tweak-whitening + direct data RKs)
 # ---------------------------------------------------------------------------
 
 
 def expand_key(key: bytes, rounds: int = DEFAULT_ROUNDS) -> list[tuple[int, int, int, int]]:
-    """Expand 256-bit key into `rounds + 1` direct bijective round keys RK[0..rounds]."""
+    """Expand 256-bit key into `rounds + 3` states:
+    `rks[0..=rounds]` effective data round keys (`KS[r] XOR DATA_RC[r]`),
+    `rks[rounds + 1]` = `rk_tw0`, `rks[rounds + 2]` = `rk_tw1`.
+    """
+    if rounds > DEFAULT_ROUNDS:
+        raise ValueError(f"rounds must be <= {DEFAULT_ROUNDS}, got {rounds}")
     k_state = bytes_to_state(key)
-    rcs = generate_round_constants(4 + rounds)
 
     s = k_state
     for w in range(4):
-        s = xor_state(mix_x(shift_r(sub_nibbles(s), w + 1)), rcs[w])
+        s = xor_state(mix_x(shift_r(sub_nibbles(s), w + 1)), ROUND_CONSTANTS[w])
+    ks_base = s
 
-    rks: list[tuple[int, int, int, int]] = [s]
+    rk_tw0 = xor_state(mix_x(shift_y(sub_nibbles(ks_base))), TWEAK_WHITEN_CONSTANTS[0])
+    rk_tw1 = xor_state(mix_x(shift_z(sub_nibbles(rk_tw0))), TWEAK_WHITEN_CONSTANTS[1])
+
+    rks: list[tuple[int, int, int, int]] = [xor_state(ks_base, DATA_ROUND_CONSTANTS[0])]
+    cur = ks_base
     for r in range(1, rounds + 1):
-        s = xor_state(mix_x(shift_r(sub_nibbles(s), r)), rcs[3 + r])
-        rks.append(s)
+        cur = xor_state(mix_x(shift_r(sub_nibbles(cur), r)), ROUND_CONSTANTS[3 + r])
+        rks.append(xor_state(cur, DATA_ROUND_CONSTANTS[r]))
 
+    rks.append(rk_tw0)
+    rks.append(rk_tw1)
     return rks
+
+
+def tweak_whiten(
+    t_state: tuple[int, int, int, int],
+    rk_tw0: tuple[int, int, int, int],
+    rk_tw1: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Apply 2-round keyed nonlinear tweak whitening before Round 0."""
+    t = mix_x(shift_y(sub_nibbles(xor_state(t_state, rk_tw0))))
+    return mix_x(shift_z(sub_nibbles(xor_state(t, rk_tw1))))
+
+
+def inv_tweak_whiten(
+    t0: tuple[int, int, int, int],
+    rk_tw0: tuple[int, int, int, int],
+    rk_tw1: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Invert 2-round keyed nonlinear tweak whitening."""
+    t = xor_state(sub_nibbles(inv_shift_z(mix_x(t0))), rk_tw1)
+    return xor_state(sub_nibbles(inv_shift_y(mix_x(t))), rk_tw0)
 
 
 def inv_key_step(
@@ -410,33 +485,33 @@ def _tweak_mul(state: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
 
 
 def _inv_tweak_mul(state: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """Inverse of _tweak_mul: alpha^14, alpha^13, alpha^12, alpha^10 per lane."""
-    m10 = _mul_alpha_pow(state, 10)
-    m12 = mul_alpha(mul_alpha(m10))
-    m13 = mul_alpha(m12)
-    m14 = mul_alpha(m13)
+    """Symmetric 5-XOR inverse of _tweak_mul via div_alpha: alpha^-1, alpha^-2, alpha^-3, alpha^-5."""
+    d1 = div_alpha(state)
+    d2 = div_alpha(d1)
+    d3 = div_alpha(d2)
+    d5 = div_alpha(div_alpha(d3))
     return (
-        (m14[0] & LANE_MASKS[0])
-        | (m13[0] & LANE_MASKS[1])
-        | (m12[0] & LANE_MASKS[2])
-        | (m10[0] & LANE_MASKS[3]),
-        (m14[1] & LANE_MASKS[0])
-        | (m13[1] & LANE_MASKS[1])
-        | (m12[1] & LANE_MASKS[2])
-        | (m10[1] & LANE_MASKS[3]),
-        (m14[2] & LANE_MASKS[0])
-        | (m13[2] & LANE_MASKS[1])
-        | (m12[2] & LANE_MASKS[2])
-        | (m10[2] & LANE_MASKS[3]),
-        (m14[3] & LANE_MASKS[0])
-        | (m13[3] & LANE_MASKS[1])
-        | (m12[3] & LANE_MASKS[2])
-        | (m10[3] & LANE_MASKS[3]),
+        (d1[0] & LANE_MASKS[0])
+        | (d2[0] & LANE_MASKS[1])
+        | (d3[0] & LANE_MASKS[2])
+        | (d5[0] & LANE_MASKS[3]),
+        (d1[1] & LANE_MASKS[0])
+        | (d2[1] & LANE_MASKS[1])
+        | (d3[1] & LANE_MASKS[2])
+        | (d5[1] & LANE_MASKS[3]),
+        (d1[2] & LANE_MASKS[0])
+        | (d2[2] & LANE_MASKS[1])
+        | (d3[2] & LANE_MASKS[2])
+        | (d5[2] & LANE_MASKS[3]),
+        (d1[3] & LANE_MASKS[0])
+        | (d2[3] & LANE_MASKS[1])
+        | (d3[3] & LANE_MASKS[2])
+        | (d5[3] & LANE_MASKS[3]),
     )
 
 
 def tweak_step(t_state: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """Advance 256-bit tweak state by one round: LFSR_tap(TweakMul(P_T(T)))."""
+    """Advance 256-bit tweak state by one v1.0.0 round: CrossPlaneTap(TweakMul(P_T(T)))."""
     p = (
         _permute_word(t_state[0]),
         _permute_word(t_state[1]),
@@ -444,21 +519,29 @@ def tweak_step(t_state: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
         _permute_word(t_state[3]),
     )
     m = _tweak_mul(p)
+    b0 = (m[0] >> 60) & 1
+    b1 = (m[1] >> 60) & 1
+    b2 = (m[2] >> 60) & 1
+    b3 = (m[3] >> 60) & 1
     return (
-        m[0] ^ ((m[0] >> 60) & 1),
-        m[1] ^ ((m[1] >> 60) & 1),
-        m[2] ^ ((m[2] >> 60) & 1),
-        m[3] ^ ((m[3] >> 60) & 1),
+        m[0] ^ b0,
+        m[1] ^ b0 ^ b1,
+        m[2] ^ b3,
+        m[3] ^ b0 ^ b2,
     )
 
 
 def inv_tweak_step(t_state: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """Invert one round of tweak_step: P_T^-1(InvTweakMul(LFSR_tap(T)))."""
+    """Invert one round of v1.0.0 tweak_step."""
+    b0 = (t_state[0] >> 60) & 1
+    b1 = (t_state[1] >> 60) & 1
+    b2 = (t_state[2] >> 60) & 1
+    b3 = (t_state[3] >> 60) & 1
     untap = (
-        t_state[0] ^ ((t_state[0] >> 60) & 1),
-        t_state[1] ^ ((t_state[1] >> 60) & 1),
-        t_state[2] ^ ((t_state[2] >> 60) & 1),
-        t_state[3] ^ ((t_state[3] >> 60) & 1),
+        t_state[0] ^ b0,
+        t_state[1] ^ b0 ^ b1,
+        t_state[2] ^ b3,
+        t_state[3] ^ b0 ^ b2,
     )
     u = _inv_tweak_mul(untap)
     return (
@@ -470,10 +553,15 @@ def inv_tweak_step(t_state: tuple[int, int, int, int]) -> tuple[int, int, int, i
 
 
 def expand_tweak(
-    tweak: bytes, rounds: int = DEFAULT_ROUNDS
+    tweak: bytes,
+    rounds: int = DEFAULT_ROUNDS,
+    rk_tw0: tuple[int, int, int, int] | None = None,
+    rk_tw1: tuple[int, int, int, int] | None = None,
 ) -> list[tuple[int, int, int, int]]:
-    """Generate `rounds + 1` round tweaks T[0..rounds]."""
+    """Generate `rounds + 1` round tweaks T[0..rounds] (with optional keyed tweak whitening)."""
     t = bytes_to_state(tweak)
+    if rk_tw0 is not None and rk_tw1 is not None:
+        t = tweak_whiten(t, rk_tw0, rk_tw1)
     ts = [t]
     for _ in range(rounds):
         t = tweak_step(t)
@@ -493,10 +581,10 @@ def encrypt_block_with_rks(
     rounds: int = DEFAULT_ROUNDS,
 ) -> bytes:
     """Encrypt one 32-byte block using pre-expanded round keys."""
-    if len(rks) != rounds + 1:
+    if len(rks) != rounds + 3:
         raise ValueError("Round key count mismatch")
     s = bytes_to_state(plaintext)
-    ts = expand_tweak(tweak, rounds)
+    ts = expand_tweak(tweak, rounds, rks[rounds + 1], rks[rounds + 2])
     for r in range(rounds):
         s = xor_state(s, xor_state(rks[r], mask_state(ts[r], INJ_MASK)))
         s = sub_nibbles(s)
@@ -514,10 +602,10 @@ def decrypt_block_with_rks(
     rounds: int = DEFAULT_ROUNDS,
 ) -> bytes:
     """Decrypt one 32-byte block using pre-expanded round keys."""
-    if len(rks) != rounds + 1:
+    if len(rks) != rounds + 3:
         raise ValueError("Round key count mismatch")
     s = bytes_to_state(ciphertext)
-    ts = expand_tweak(tweak, rounds)
+    ts = expand_tweak(tweak, rounds, rks[rounds + 1], rks[rounds + 2])
     s = xor_state(s, xor_state(rks[rounds], mask_state(ts[rounds], INJ_MASK)))
     for r in range(rounds - 1, -1, -1):
         if r < rounds - 1:
@@ -655,17 +743,37 @@ def _cube_rc(rc_state: tuple[int, int, int, int]) -> list[list[list[int]]]:
     return _bytes_to_cube(state_to_bytes(rc_state))
 
 
-def _cube_expand_key(key: bytes, rounds: int) -> list[list[list[list[int]]]]:
+def _cube_expand_key(
+    key: bytes, rounds: int
+) -> tuple[list[list[list[list[int]]]], list[list[list[int]]], list[list[list[int]]]]:
     k_cube = _bytes_to_cube(key)
-    rcs = [_cube_rc(rc) for rc in generate_round_constants(4 + rounds)]
+    ks_rcs = [_cube_rc(rc) for rc in ROUND_CONSTANTS]
+    data_rcs = [_cube_rc(rc) for rc in DATA_ROUND_CONSTANTS]
+    tw_rcs = [_cube_rc(rc) for rc in TWEAK_WHITEN_CONSTANTS]
+
     s = k_cube
     for w in range(4):
-        s = _cube_xor(_cube_mix_x(_cube_shift_r(_cube_sub(s), w + 1)), rcs[w])
-    rks = [s]
+        s = _cube_xor(_cube_mix_x(_cube_shift_r(_cube_sub(s), w + 1)), ks_rcs[w])
+    ks_base = s
+
+    rk_tw0 = _cube_xor(_cube_mix_x(_cube_shift_r(_cube_sub(ks_base), 0)), tw_rcs[0])
+    rk_tw1 = _cube_xor(_cube_mix_x(_cube_shift_r(_cube_sub(rk_tw0), 1)), tw_rcs[1])
+
+    rks = [_cube_xor(ks_base, data_rcs[0])]
+    cur = ks_base
     for r in range(1, rounds + 1):
-        s = _cube_xor(_cube_mix_x(_cube_shift_r(_cube_sub(s), r)), rcs[3 + r])
-        rks.append(s)
-    return rks
+        cur = _cube_xor(_cube_mix_x(_cube_shift_r(_cube_sub(cur), r)), ks_rcs[3 + r])
+        rks.append(_cube_xor(cur, data_rcs[r]))
+    return rks, rk_tw0, rk_tw1
+
+
+def _cube_tweak_whiten(
+    t_cube: list[list[list[int]]],
+    rk_tw0: list[list[list[int]]],
+    rk_tw1: list[list[list[int]]],
+) -> list[list[list[int]]]:
+    t = _cube_mix_x(_cube_shift_r(_cube_sub(_cube_xor(t_cube, rk_tw0)), 0))
+    return _cube_mix_x(_cube_shift_r(_cube_sub(_cube_xor(t, rk_tw1)), 1))
 
 
 def _cube_tweak_step(t_cube: list[list[list[int]]]) -> list[list[list[int]]]:
@@ -681,8 +789,14 @@ def _cube_tweak_step(t_cube: list[list[list[int]]]) -> list[list[list[int]]]:
                 u = (y << 2) | z
                 nu = (7 * u + c_off[x]) & 15
                 out[nx][nu >> 2][nu & 3] = gf4_mul(lane_coeff[nx], t_cube[x][y][z])
-    # Cross-lane 1-nibble LFSR feedback tap: out[0] ^= out[60] (idx(3, 3, 0) = 60)
-    out[0][0][0] ^= out[3][3][0]
+    # Cross-plane primitive LFSR feedback tap mat=(1, 3, 8, 5) at nibble 60 (idx(3, 3, 0))
+    nib60 = out[3][3][0]
+    b0 = (nib60 >> 3) & 1
+    b1 = (nib60 >> 2) & 1
+    b2 = (nib60 >> 1) & 1
+    b3 = nib60 & 1
+    tap_nib = (b0 << 3) | ((b0 ^ b1) << 2) | (b3 << 1) | (b0 ^ b2)
+    out[0][0][0] ^= tap_nib
     return out
 
 
@@ -699,8 +813,8 @@ def encrypt_block_oracle(
     key: bytes, tweak: bytes, plaintext: bytes, rounds: int = DEFAULT_ROUNDS
 ) -> bytes:
     """Reference [4][4][4] nibble-array encryption oracle without bitslicing."""
-    rks = _cube_expand_key(key, rounds)
-    t_cur = _bytes_to_cube(tweak)
+    rks, rk_tw0, rk_tw1 = _cube_expand_key(key, rounds)
+    t_cur = _cube_tweak_whiten(_bytes_to_cube(tweak), rk_tw0, rk_tw1)
     ts = [t_cur]
     for _ in range(rounds):
         t_cur = _cube_tweak_step(t_cur)
@@ -720,8 +834,8 @@ def decrypt_block_oracle(
     key: bytes, tweak: bytes, ciphertext: bytes, rounds: int = DEFAULT_ROUNDS
 ) -> bytes:
     """Reference [4][4][4] nibble-array decryption oracle without bitslicing."""
-    rks = _cube_expand_key(key, rounds)
-    t_cur = _bytes_to_cube(tweak)
+    rks, rk_tw0, rk_tw1 = _cube_expand_key(key, rounds)
+    t_cur = _cube_tweak_whiten(_bytes_to_cube(tweak), rk_tw0, rk_tw1)
     ts = [t_cur]
     for _ in range(rounds):
         t_cur = _cube_tweak_step(t_cur)

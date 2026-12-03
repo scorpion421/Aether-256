@@ -1,4 +1,4 @@
-//! C-ABI FFI surface for Aether-256 v0.5 and Aether-SIV-256.
+//! C-ABI FFI surface for Aether-256 v1.0.0, Aether-SIV-256, and Aether-Wide-256.
 
 use core::ffi::c_char;
 use core::slice;
@@ -9,7 +9,7 @@ use aether256::siv::{
     resolve_backend, AetherSiv256, AetherSivStreamDecryptor, AetherSivStreamEncryptor, Backend,
     Error,
 };
-use aether256::state::{zeroize_bytes, zeroize_states, State, DEFAULT_ROUNDS};
+use aether256::state::{zeroize_bytes, zeroize_states, RoundKeys};
 use aether256::wide::AetherWide256;
 
 pub const AETHER256_OK: i32 = 0;
@@ -26,7 +26,7 @@ static BACKEND_AVX512_GFNI: &[u8] = b"avx512_gfni\0";
 
 /// Opaque reusable key schedule handle for repeated block operations.
 pub struct Aether256KeyCtx {
-    rks: [State; DEFAULT_ROUNDS + 1],
+    rks: RoundKeys,
 }
 
 impl Drop for Aether256KeyCtx {

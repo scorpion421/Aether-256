@@ -1,4 +1,4 @@
-//! Optional, vendor-neutral GPU compute acceleration for Aether-256 v0.5 via `wgpu` + WGSL.
+//! Optional, vendor-neutral GPU compute acceleration for Aether-256 v1.0.0 via `wgpu` + WGSL.
 //!
 //! Runs identically on Vulkan, DirectX 12, and Metal across AMD, NVIDIA, Intel, and Apple Silicon
 //! GPUs with zero vendor-specific extensions. GPU acceleration is strictly optional: callers using
@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use aether256::scalar;
 use aether256::siv::{ctr_crypt_in_place_from_block_with_backend, AetherSiv256, Backend, Error};
 use aether256::state::{
-    ct_eq, zeroize_block_slice, zeroize_bytes, zeroize_states, State, DEFAULT_ROUNDS,
+    ct_eq, zeroize_block_slice, zeroize_bytes, zeroize_states, RoundKeys, KEY_SCHEDULE_WORDS,
 };
 use wgpu::util::DeviceExt;
 
@@ -85,7 +85,7 @@ impl From<Error> for GpuError {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct KernelUniforms {
-    rks: [[u32; 4]; 74],
+    rks: [[u32; 4]; 78],
     tag_v: [[u32; 4]; 2],
     params: [u32; 4],
     extra: [u32; 4],
@@ -112,20 +112,20 @@ fn zeroize_uniforms(u: &mut KernelUniforms) {
     zeroize_bytes(bytes);
 }
 
-fn zeroize_rks_uniform(rks: &mut [[u32; 4]; 74]) {
-    // SAFETY: `[[u32; 4]; 74]` is contiguous POD with no padding bytes.
+fn zeroize_rks_uniform(rks: &mut [[u32; 4]; 78]) {
+    // SAFETY: `[[u32; 4]; 78]` is contiguous POD with no padding bytes.
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(
-            (rks as *mut [[u32; 4]; 74]) as *mut u8,
-            std::mem::size_of::<[[u32; 4]; 74]>(),
+            (rks as *mut [[u32; 4]; 78]) as *mut u8,
+            std::mem::size_of::<[[u32; 4]; 78]>(),
         )
     };
     zeroize_bytes(bytes);
 }
 
-fn pack_rks_uniform(rks: &[State; DEFAULT_ROUNDS + 1]) -> [[u32; 4]; 74] {
-    let mut out = [[0u32; 4]; 74];
-    for r in 0..=DEFAULT_ROUNDS {
+fn pack_rks_uniform(rks: &RoundKeys) -> [[u32; 4]; 78] {
+    let mut out = [[0u32; 4]; 78];
+    for r in 0..KEY_SCHEDULE_WORDS {
         let s = rks[r];
         out[2 * r] = [s[0] as u32, s[1] as u32, s[2] as u32, s[3] as u32];
         out[2 * r + 1] = [
@@ -147,10 +147,10 @@ fn pack_tag_v(tag_v: &[u8; 32]) -> [[u32; 4]; 2] {
 }
 
 struct SivTagKeys<'a> {
-    leaf: &'a [State; DEFAULT_ROUNDS + 1],
-    node: &'a [State; DEFAULT_ROUNDS + 1],
-    final_rk: &'a [State; DEFAULT_ROUNDS + 1],
-    root: &'a [State; DEFAULT_ROUNDS + 1],
+    leaf: &'a RoundKeys,
+    node: &'a RoundKeys,
+    final_rk: &'a RoundKeys,
+    root: &'a RoundKeys,
 }
 
 fn pad_to_u32_bytes(src: &[u8]) -> Vec<u8> {
@@ -171,7 +171,7 @@ fn dispatch_dims(n_items: u32) -> (u32, u32) {
     }
 }
 
-fn derive_subkey(master: &[State; DEFAULT_ROUNDS + 1], dom_id: u16) -> [State; DEFAULT_ROUNDS + 1] {
+fn derive_subkey(master: &RoundKeys, dom_id: u16) -> RoundKeys {
     let mut dom_tweak = [0u8; 32];
     dom_tweak[0..2].copy_from_slice(&dom_id.to_le_bytes());
     let mut dom_const = [0u8; 32];
@@ -183,7 +183,7 @@ fn derive_subkey(master: &[State; DEFAULT_ROUNDS + 1], dom_id: u16) -> [State; D
 }
 
 fn ctr_tail_xor_cpu(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     blk_idx: u64,
     tail: &mut [u8],
@@ -203,7 +203,7 @@ fn ctr_tail_xor_cpu(
     zeroize_bytes(&mut ks);
 }
 
-fn reduce_nodes_cpu(node_rks: &[State; DEFAULT_ROUNDS + 1], mut nodes: Vec<[u8; 32]>) -> [u8; 32] {
+fn reduce_nodes_cpu(node_rks: &RoundKeys, mut nodes: Vec<[u8; 32]>) -> [u8; 32] {
     while nodes.len() > 1 {
         let pairs = nodes.len() / 2;
         let odd = (nodes.len() & 1) == 1;
@@ -225,7 +225,7 @@ fn reduce_nodes_cpu(node_rks: &[State; DEFAULT_ROUNDS + 1], mut nodes: Vec<[u8; 
 /// Execute chunked CTR using a fallible chunk runner, reporting the exact processed byte offset
 /// on failure so callers can resume without double-XORing earlier chunks.
 fn ctr_crypt_chunked_fallible<F>(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     buf: &mut [u8],
     max_chunk_bytes: usize,
@@ -263,7 +263,7 @@ where
 
 /// Single production CPU-fallback handler for partial or total GPU CTR failures.
 fn ctr_crypt_apply_fallback(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     buf: &mut [u8],
     gpu_res: Result<(), GpuError>,
@@ -294,7 +294,7 @@ fn ctr_crypt_apply_fallback(
 /// Delegates directly to the same `ctr_crypt_chunked_fallible` + `ctr_crypt_apply_fallback`
 /// production codepath used by `AetherGpuContext` and `AetherHybridEngine`.
 pub fn ctr_crypt_with_resumable_fallback<F>(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     buf: &mut [u8],
     max_chunk_bytes: usize,
@@ -553,7 +553,7 @@ impl AetherGpuContext {
 
     fn ctr_crypt_gpu_chunk_with_packed(
         &self,
-        rk_u: &[[u32; 4]; 74],
+        rk_u: &[[u32; 4]; 78],
         tv_u: &[[u32; 4]; 2],
         base_blk: u64,
         chunk: &mut [u8],
@@ -628,7 +628,7 @@ impl AetherGpuContext {
 
     fn ctr_crypt_in_place_with_rks_inner(
         &self,
-        rks: &[State; DEFAULT_ROUNDS + 1],
+        rks: &RoundKeys,
         tag_v: &[u8; 32],
         buf: &mut [u8],
         max_chunk_bytes: usize,
@@ -656,7 +656,7 @@ impl AetherGpuContext {
     /// `&mut buf[processed_bytes..]` without double-XORing earlier chunks.
     pub fn ctr_crypt_in_place_with_rks(
         &self,
-        rks: &[State; DEFAULT_ROUNDS + 1],
+        rks: &RoundKeys,
         tag_v: &[u8; 32],
         buf: &mut [u8],
     ) -> Result<(), GpuError> {
@@ -1272,7 +1272,7 @@ impl AetherHybridEngine {
         buf: &mut [u8],
         run_gpu: F,
     ) where
-        F: FnOnce(&AetherGpuContext, &[State; DEFAULT_ROUNDS + 1], &[u8; 32], &mut [u8])
+        F: FnOnce(&AetherGpuContext, &RoundKeys, &[u8; 32], &mut [u8])
             -> Result<(), GpuError>,
     {
         let mut rks = scalar::expand_key(key);

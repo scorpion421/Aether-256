@@ -4,6 +4,31 @@ All notable changes to Aether-256 are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-03
+
+### Breaking
+
+- Lifted the experimental `v0.5` specification freeze to introduce three core cipher hardening upgrades across all engines (`Rust` scalar/AVX2/AVX-512/AVX-512+GFNI, `C99 FFI`, `WGSL` Vulkan/DX12 GPU, and `Python` bitslice/3D oracle), updating all official reference test vectors (`TV1 = 272432af5cbb3c348c9bd36f08aaf2351f7d73fc574d1c8ab69fe8ca8f2df508`):
+  - **2-round keyed nonlinear tweak whitening**: Every tweak now passes through two keyed nonlinear SPN rounds before Round 0 using dedicated subkeys branched from the whitened master key, adding at least 5 active S-boxes to any nonzero tweak difference and collapsing black-box multi-tweak TK2 cancellation at Round 2.
+  - **Maximal-period primitive degree-256 tweak LFSR**: Replaced the `v0.5` tweak feedback tap with a self-inverse cross-plane `GF(2)` tap (`mat=(1,3,8,5)` at nibble 60) proven primitive against all 11 prime factors of `2^256 - 1` (exact maximal period `2^256 - 1`, zero proper `GF(2)`-invariant subspaces, non-`GF(16)`-linear), paired with a symmetric 5-XOR inverse multiplier.
+  - **Full 4-lane 256-bit round constants**: Expanded the round constant schedule to 79 distinct 256-bit constants spanning all four lanes (`40` key-schedule constants, `37` direct data-path constants pre-XORed into the expanded round keys, and `2` tweak-whitening subkey constants), eliminating single-lane constant asymmetry.
+
+### Added
+
+- Added constant-time SIMD batch decryption entry points across all x86-64 backends (`decrypt_4x_avx2`, `decrypt_8x_avx512`, `decrypt_8x_avx512_gfni`, and `decrypt_16x_avx512_gfni`), reaching `245.01 MiB/s` (8x) and `327.40 MiB/s` (16x) single-threaded on Zen 4 with full `dudect` and release disassembly verification.
+- Upgraded the red-team cryptanalysis suite (`redteam_audit.rs`, `redteam_cryptanalysis.py`, `REDTEAM_REPORT.md`) with a Related-Key-Tweak Boomerang simulation (`Sim 1b`), a 64-chosen-plaintext full 256-bit master-key recovery on 5-round `v1.0.0` that works even without knowing the secret tweak-whitening subkeys (`20/20` at `R=5`, `0/20` at `R=6`), and white-box fixed-tweak-pair `Mode F` TK2 stress testing (`R=5` reach, collapsing at `R=6`).
+
+### Security
+
+- Closed all 6 P0, P1, and P2 findings from an independent audit of `v0.9.5`:
+  - Fixed `MODE_PROOFS.md` security reductions: unified mixed-length `|M_tail| = 0` and `|M_tail| > 0` queries in `Theorem 4` (STPRP) with explicit transcript independence, accounted for verifier IC queries `q_total = q_ic + sigma_eval` in `Theorem 2` (CMT-4), added a quantitative multi-chunk streaming bound in `Theorem 3` (OAE2), and tightened key-distinctness accounting in `Lemma 1` and `Theorem 1`.
+  - Added deterministic zeroization of all ZMM stack-spill locals in `simd_avx512_gfni.rs` bulk CTR and TDM pipelines, and expanded Pillar 2 release disassembly contracts in `forensic_suite.py` from 11 to 20 security-critical symbols (`20/20 PASS`).
+  - Serialized process-global worker-pool tests in `cross_verify.rs` with a mutex to prevent parallel test interference, seeded `forensic_audit.rs` SAC PRNGs deterministically per `(target, in_bit)`, added explicit `16 x 16` `GF(2)` transpose duality verification for ZCLA in `redteam_cryptanalysis.py`, and enforced monotonic Pareto upper-bound tracking in MILP budget sweeps.
+
+### Changed
+
+- Re-verified the full `v1.0.0` release across CPU and GPU: `25/25` Rust workspace tests, `9/9` forensic pillars (`PASS=9 SKIP=0 WARN=0 FAIL=0 ERROR=0`), `48/48` core + `48/48` expanded `dudect` stats (`max|t| <= 2.72 < 4.5`), `0` strict clippy warnings, `410.56 MiB/s` 1T / `2,986.25 MiB/s` 16T CTR and `1,058.62 / 1,156.38 MiB/s` 16T SIV-256 on Zen 4, and `22,108.27 MiB/s` VRAM CTR with Vulkan + DX12 bit-exact parity on RX 7900 XTX.
+
 ## [0.9.5] - 2026-12-03
 
 ### Added

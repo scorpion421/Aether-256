@@ -1,4 +1,4 @@
-"""Cross-verify compiled Rust cdylib (`aether256_ffi.dll`) C-ABI FFI against Python `aether256.py` v0.5."""
+"""Cross-verify compiled Rust cdylib (`aether256_ffi.dll`) C-ABI FFI against Python `aether256.py` v1.0.0."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-//! Zero-dependency constant-time Aether-256 v0.5 and Aether-SIV-256 library.
+//! Zero-dependency constant-time Aether-256 v1.0.0, Aether-SIV-256, and Aether-Wide-256 library.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -22,6 +22,6 @@ pub use scalar::{decrypt_block, encrypt_block, expand_key, inv_key_step};
 #[cfg(feature = "alloc")]
 pub use siv::{AetherSiv256, AetherSivStreamDecryptor, AetherSivStreamEncryptor};
 pub use siv::{resolve_backend, Backend, Error, ResolvedBackend};
-pub use state::{State, DEFAULT_ROUNDS};
+pub use state::{RoundKeys, State, DEFAULT_ROUNDS, KEY_SCHEDULE_WORDS};
 #[cfg(feature = "alloc")]
 pub use wide::AetherWide256;

@@ -97,7 +97,7 @@ def run_p01_tweak_subspaces() -> None:
 
     assert not nonzero_dims, f"Found short invariant tweak subspaces: {nonzero_dims}"
     print(f"rank(L) = {rank_l}/256 (invertible)")
-    print("v0.5 tweak_step (tap=(0,60)): dim ker(L^d - I) == 0 for ALL 1 <= d <= 256 (d_min = 366503875925 = (2^40 - 1)/3; f_216 primitive order 2^216 - 1)")
+    print("v1.0.0 tweak_step (mat=(1,3,8,5)@60): dim ker(L^d - I) == 0 for ALL 1 <= d <= 256 (primitive deg-256 over GF(2), exact maximal period d_min = 2^256 - 1)")
 
     # Key-schedule round transformation rank comparison: v0.3 (H*Shift + I) vs v0.4 (H*Shift)
     m_y = _build_linear_round_f2_rows(0)

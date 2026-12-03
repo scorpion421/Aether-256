@@ -1,19 +1,21 @@
-"""Aether-256 v0.5 Red-Team Cryptanalysis & Mode-Breaking Suite.
+"""Aether-256 v1.0.0 Red-Team Cryptanalysis & Mode-Breaking Suite.
 
 Executes offensive mathematical, algebraic, MILP, and native simulated attacks
-against the frozen Aether-256 v0.5 cipher and custom modes:
+against the Aether-256 v1.0.0 cipher and custom modes:
   Attack 1 : Coupled TK2 (RK-RT) MILP: local 4W+R bounds, exact 4W whitening OPT,
              whitening-free internal-window (W=0) bounds for zero-double-counting
-             36-round sub-additivity, and key-budgeted data_only Pareto frontier.
+             36-round sub-additivity (+5 S-boxes from 2R keyed tweak_whiten when dT!=0),
+             and monotonic key-budgeted data_only Pareto frontier.
   Attack 2 : Exhaustive local GF(2)^4 subspace (65) and separable column nonlinear
-             invariant (510) scanner on S_nb2 + MixX, plus all 40 key-schedule RCs.
+             invariant (510) scanner on S_nb2 + MixX, plus all 79 4-lane 256-bit constants.
   Attack 3 : Exhaustive truncated Impossible-Differential & Zero-Correlation Linear
-             (ZCLA) miss-in-the-middle search (R=3..8; 1-nibble, 1-column, 1-lane).
-  Attack 4 : 2-round slide & self-similarity audit across all 40 RCs (38 2R deltas),
-             exact GF(2) rank of (L^2 - I), and RK[r] ^ RK[r+2] Hamming distribution.
-  Attack 5 : Native Rust redteam_audit (Boomerang, 4-bit diff recovery, full 256-bit
-             5-round master-key recovery, 4-mode TK2 cancellation incl. backward-KS
-             inversion, d=4..16 integrals, Wide-256 & SIV-256 behavioral probes).
+             (ZCLA) miss-in-the-middle search (R=3..8; 1-nibble, 1-column, 1-lane) with
+             explicit GF(2) vs GF(16) trace-duality verification of H^T.
+  Attack 4 : 2-round slide & self-similarity audit across all 40 4-lane RCs (38 2R deltas),
+             exact GF(2) rank of (L^2 - I), primitive deg-256 tweak period, and RK[r]^RK[r+2] HD.
+  Attack 5 : Native Rust redteam_audit (Boomerang, RKT Boomerang, 4-bit diff recovery,
+             full 256-bit 5-round master-key recovery in 64 CPs agnostic to tweak_whiten,
+             multi-tweak vs white-box TK2 Modes A..F, d=4..16 integrals, Wide & SIV probes).
 
 Uses cryptanalytic finding statuses instead of PASS/FAIL:
   REDUCED_ROUND_BREAK_CONFIRMED : Expected reduced-round break observed; full R=36 clean.
@@ -161,9 +163,9 @@ def solve_dual_r0_r1_tweak_py(
     return dt_bytes
 
 
-def invert_rk0_to_key_py(rk0: tuple[int, int, int, int]) -> bytes:
-    rcs = ae.generate_round_constants(40)
-    s = rk0
+def invert_rk0_to_key_py(ks0: tuple[int, int, int, int]) -> bytes:
+    rcs = ae.ROUND_CONSTANTS
+    s = ks0
     for w in (3, 2, 1, 0):
         s = ae.inv_key_step(s, rcs[w], w + 1)
     return ae.state_to_bytes(s)
@@ -513,7 +515,7 @@ def verify_milp_soundness_against_concrete_trail() -> None:
     t1 = rng.randbytes(32)
     t2 = bytes(a ^ b for a, b in zip(t1, dt))
     pt = rng.randbytes(32)
-    rcs = ae.generate_round_constants(40)
+    rcs = ae.ROUND_CONSTANTS
 
     # Trace real whitening states kw[0..3]
     kw_diffs = []
@@ -523,7 +525,8 @@ def verify_milp_soundness_against_concrete_trail() -> None:
         kw_diffs.append(state_to_active_nibbles(ae.xor_state(s1_k, s2_k)))
         s1_k = ae.xor_state(ae.mix_x(ae.shift_r(ae.sub_nibbles(s1_k), w + 1)), rcs[w])
         s2_k = ae.xor_state(ae.mix_x(ae.shift_r(ae.sub_nibbles(s2_k), w + 1)), rcs[w])
-    assert s1_k == rks1[0] and s2_k == rks2[0]
+    assert s1_k == ae.xor_state(rks1[0], ae.DATA_ROUND_CONSTANTS[0])
+    assert s2_k == ae.xor_state(rks2[0], ae.DATA_ROUND_CONSTANTS[0])
 
     # Trace real data + tweak states across 4 rounds
     rounds = 4
@@ -681,18 +684,21 @@ def attack1_tk2_milp() -> dict:
             if (w4_opt["dual_lb"] is not None and body_36_lb is not None)
             else None
         )
+        total_4w_2tw_36r_lb = (total_4w_36r_lb + 5) if total_4w_36r_lb is not None else None
         res["disjoint_windows_in_36r"] = n_disjoint
         res["sound_36r_body_sbox_lb"] = body_36_lb
         res["sound_4w_plus_36r_sbox_lb"] = total_4w_36r_lb
+        res["sound_4w_2tw_36r_sbox_lb_if_dt_nonzero"] = total_4w_2tw_36r_lb
         w0_rows.append(res)
         print(
             f"  RK-RT (W=0 body, combined) R={r} | {tag:<14} | inc={str(res['incumbent']):>3} "
             f"dual_lb={str(res['dual_lb']):>3} | n_key={res['ks_act']} n_data={res['data_act']} "
-            f"| sound 4W+36R lb >= {total_4w_36r_lb} S-boxes ({n_disjoint}x{res['dual_lb']}+{w4_opt['dual_lb']}) | {res['time_s']:5.2f}s"
+            f"| sound 4W+36R lb >= {total_4w_36r_lb} (+5 if dT!=0 via 2R tweak_whiten -> >= {total_4w_2tw_36r_lb}) | {res['time_s']:5.2f}s"
         )
 
-    # 1c. Key-budgeted data_only Pareto frontier (W=0, R=6, n_key <= B)
+    # 1c. Key-budgeted data_only Pareto frontier (W=0, R=6, n_key <= B) with monotonic incumbent tracking
     pareto_rows = []
+    best_inc_so_far: int | None = None
     for budget in (32, 48, 64, 96):
         res = solve_rk_rt_window_milp(
             rounds=6,
@@ -703,6 +709,10 @@ def attack1_tk2_milp() -> dict:
             max_ks_act=budget,
             time_limit=20.0,
         )
+        if res["incumbent"] is not None:
+            if best_inc_so_far is None or res["incumbent"] < best_inc_so_far:
+                best_inc_so_far = res["incumbent"]
+        res["monotonic_inc_data_ub"] = best_inc_so_far
         if res["infeasible"]:
             tag = "INFEASIBLE"
         elif res["optimal"]:
@@ -712,7 +722,7 @@ def attack1_tk2_milp() -> dict:
         pareto_rows.append(res)
         print(
             f"  RK-RT (W=0 Pareto data_only) R=6, n_key<={budget:2d} | {tag:<14} | "
-            f"inc_data={str(res['incumbent']):>4} dual_lb_data={str(res['dual_lb']):>4} "
+            f"inc_data={str(res['incumbent']):>4} mono_ub={str(best_inc_so_far):>4} dual_lb_data={str(res['dual_lb']):>4} "
             f"| n_key={res['ks_act']} | {res['time_s']:5.2f}s"
         )
 
@@ -861,17 +871,17 @@ def attack2_invariant_subspace_and_nonlinear() -> dict:
         (a ^ mul_tbl[2, a] ^ mul_tbl[4, a] ^ mul_tbl[6, a]) == a for a in range(16)
     )
 
-    # 2c. All 40 key-schedule round constants (4 whitening + 36 rounds, lane x=0 -> 64 bits)
-    rcs = ae.generate_round_constants(40)
-    rc_64 = [
-        ((rc[0] & 0xFFFF) << 48)
-        | ((rc[1] & 0xFFFF) << 32)
-        | ((rc[2] & 0xFFFF) << 16)
-        | (rc[3] & 0xFFFF)
-        for rc in rcs
-    ]
-    rc_rank_40 = gf2_rank_bits(rc_64, 64)
-    rc_distinct_40 = len(set(rc_64))
+    # 2c. All 79 full 256-bit 4-lane v1.0.0 constants (40 KS + 37 Data + 2 Tweak-Whiten)
+    all_79_consts = (
+        list(ae.ROUND_CONSTANTS)
+        + list(ae.DATA_ROUND_CONSTANTS)
+        + list(ae.TWEAK_WHITEN_CONSTANTS)
+    )
+    rc_256 = [int.from_bytes(ae.state_to_bytes(rc), "little") for rc in all_79_consts]
+    rc_rank_79 = gf2_rank_bits(rc_256, 256)
+    rc_distinct_79 = len(set(rc_256))
+    rc_rank_40 = gf2_rank_bits(rc_256[:40], 256)
+    rc_distinct_40 = len(set(rc_256[:40]))
 
     print(
         f"  S_nb2 cycles={n_cyc}, fixed_pts={fixed_pts} | "
@@ -883,15 +893,15 @@ def attack2_invariant_subspace_and_nonlinear() -> dict:
         f"max|bias|={max_mixx_bias:.6f} (note: global diagonal U={{(a,a,a,a)}} preserved by MixX={diag_preserved})"
     )
     print(
-        f"  All 40 key-schedule ROUND_CONSTANTS[0..40]: distinct={rc_distinct_40}/40, "
-        f"GF(2) rank={rc_rank_40}/16 (16-bit LFSR span)"
+        f"  All 79 4-lane v1.0.0 constants (40 KS + 37 Data + 2 TW): distinct={rc_distinct_79}/79, "
+        f"GF(2) 256-bit rank={rc_rank_79}/79 (KS 40: distinct={rc_distinct_40}/40, rank={rc_rank_40}/40)"
     )
 
     found_local = (
         exact_coset_transitions[3] > 0
         or sum(mixx_closed_local_subspaces.values()) > 0
         or mixx_preserved_separable > 0
-        or rc_distinct_40 != 40
+        or rc_distinct_79 != 79
     )
     status = "ATTACK_FOUND" if found_local else "NO_BREAK_OBSERVED_IN_SCOPE"
     print(f"  Local subspace & separable invariant verdict | {status}")
@@ -901,7 +911,7 @@ def attack2_invariant_subspace_and_nonlinear() -> dict:
             "Exhaustive over the 65 nontrivial local GF(2) subspaces of GF(2)^4 and the 510 "
             "separable column invariants G(x) = g(x0)^g(x1)^g(x2)^g(x3). Global cross-nibble "
             "subspaces (such as the diagonal U={(a,a,a,a)} preserved by MixX because row sums "
-            "equal 1) are outside this local class and are broken by asymmetric round keys and RCs."
+            "equal 1) are outside this local class and are broken by asymmetric 4-lane round keys and RCs."
         ),
         "sbox_cycles": n_cyc,
         "sbox_fixed_points": fixed_pts,
@@ -912,7 +922,9 @@ def attack2_invariant_subspace_and_nonlinear() -> dict:
         "mixx_preserved_separable_invariants": mixx_preserved_separable,
         "max_mixx_separable_bias": round(max_mixx_bias, 6),
         "diagonal_subspace_preserved_by_mixx": diag_preserved,
-        "rc_count_tested": 40,
+        "rc_count_tested": 79,
+        "rc_distinct_79": rc_distinct_79,
+        "rc_gf2_rank_79": rc_rank_79,
         "rc_distinct_40": rc_distinct_40,
         "rc_gf2_rank_40": rc_rank_40,
     }
@@ -1083,11 +1095,43 @@ def _run_miss_in_the_middle(
     return longest, counts
 
 
+def verify_gf2_transpose_nibble_duality() -> None:
+    """Explicitly verify that the 16x16 GF(2) transpose (M_H^T)^-1 for linear mask propagation
+    has identical nibble branch number (5) and identical nibble-support propagation as H over GF(16)."""
+    h = ae.H_MATRIX
+    # Build 16x16 GF(2) matrix M_H where column (4*col_x + ib) is H * (e_{col_x} * 2^ib)
+    m_cols = [0] * 16
+    for col_x in range(4):
+        for ib in range(4):
+            c_idx = col_x * 4 + ib
+            col_bits = 0
+            for row_x in range(4):
+                val = ae.gf4_mul(h[row_x][col_x], 1 << ib)
+                col_bits |= val << (row_x * 4)
+            m_cols[c_idx] = col_bits
+    # Because H is involutory over GF(16), M_H^2 = I_16, hence (M_H^T)^-1 = M_H^T.
+    # Build M_H^T rows (which equal M_H columns!) and check exhaustive nibble branch number == 5.
+    min_nibble_branch_mt = 99
+    for mask in range(1, 65536):
+        wt_in = sum(1 for x in range(4) if ((mask >> (4 * x)) & 0xF) != 0)
+        out = 0
+        for row in range(16):
+            if (m_cols[row] & mask).bit_count() & 1:
+                out |= 1 << row
+        wt_out = sum(1 for x in range(4) if ((out >> (4 * x)) & 0xF) != 0)
+        if wt_in + wt_out < min_nibble_branch_mt:
+            min_nibble_branch_mt = wt_in + wt_out
+    assert min_nibble_branch_mt == 5, (
+        f"Expected GF(2) transpose nibble branch number 5, got {min_nibble_branch_mt}"
+    )
+
+
 def attack3_impossible_differentials_and_zcla() -> dict:
     print(
         "\n[Attack 3] Truncated Impossible-Differential & Dual Zero-Correlation Linear (ZCLA) Search (R=3..8)"
     )
     verify_shift_perms_against_cipher()
+    verify_gf2_transpose_nibble_duality()
     sh = [_shift_perm(0), _shift_perm(1)]
     ish = [_inv_perm(sh[0]), _inv_perm(sh[1])]
 
@@ -1142,9 +1186,9 @@ def attack3_impossible_differentials_and_zcla() -> dict:
 
 def attack4_slide_and_self_similarity() -> dict:
     print(
-        "\n[Attack 4] 2-Round Slide & Self-Similarity Audit (all 40 RCs / 38 2R deltas, ker(L^2 - I), RK[r]^RK[r+2])"
+        "\n[Attack 4] 2-Round Slide & Self-Similarity Audit (all 40 4-lane RCs / 38 2R deltas, ker(L^2 - I), RK[r]^RK[r+2])"
     )
-    rcs = ae.generate_round_constants(40)
+    rcs = ae.ROUND_CONSTANTS
     rc_deltas_2 = [
         tuple(rcs[r][k] ^ rcs[r + 2][k] for k in range(4)) for r in range(len(rcs) - 2)
     ]
@@ -1255,14 +1299,17 @@ def self_test_redteam_suite() -> None:
     k2 = invert_rk0_to_key_py(ae.bytes_to_state(bytes(rk2_0_b)))
     rks1 = ae.expand_key(k1, 4)
     rks2 = ae.expand_key(k2, 4)
-    assert ae.state_to_bytes(rks1[0]) == rk1_0_b
-    assert ae.state_to_bytes(rks2[0]) == bytes(rk2_0_b)
+    assert ae.state_to_bytes(ae.xor_state(rks1[0], ae.DATA_ROUND_CONSTANTS[0])) == rk1_0_b
+    assert ae.state_to_bytes(ae.xor_state(rks2[0], ae.DATA_ROUND_CONSTANTS[0])) == bytes(rk2_0_b)
     drk0 = ae.xor_state(rks1[0], rks2[0])
     drk1 = ae.xor_state(rks1[1], rks2[1])
     dt = solve_dual_r0_r1_tweak_py(drk0, drk1)
     dt_st = ae.bytes_to_state(dt)
     assert ae.xor_state(drk0, mask_inj_py(dt_st)) == (0, 0, 0, 0)
     assert sum(state_to_active_nibbles(ae.xor_state(drk1, mask_inj_py(ae.tweak_step(dt_st))))) == 2
+
+    # 2b. Verify explicit 16x16 GF(2) transpose duality for ZCLA
+    verify_gf2_transpose_nibble_duality()
 
     # 3. Verify MILP constraints accept real Mode-D concrete differential trails (both W=0 and 4W+R)
     verify_milp_soundness_against_concrete_trail()
@@ -1287,7 +1334,7 @@ def self_test_redteam_suite() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Aether-256 v0.5 Red-Team Cryptanalysis Suite")
+    parser = argparse.ArgumentParser(description="Aether-256 v1.0.0 Red-Team Cryptanalysis Suite")
     parser.add_argument(
         "--report",
         type=Path,
@@ -1312,12 +1359,12 @@ def main() -> None:
 
     t0 = time.time()
     print("===========================================================================")
-    print("  Aether-256 v0.5: Red-Team Offensive Cryptanalysis & Mode-Breaking Suite")
+    print("  Aether-256 v1.0.0: Red-Team Offensive Cryptanalysis & Mode-Breaking Suite")
     print("===========================================================================")
 
     self_test_redteam_suite()
 
-    report: dict = {"cipher_spec": "Aether-256 v0.5", "attacks": {}}
+    report: dict = {"cipher_spec": "Aether-256 v1.0.0", "attacks": {}}
     report["attacks"]["attack1_tk2_milp"] = attack1_tk2_milp()
     report["attacks"]["attack2_local_subspace_separable_invariants"] = (
         attack2_invariant_subspace_and_nonlinear()

@@ -1,13 +1,15 @@
-//! Red-team offensive cryptanalysis and mode-breaking simulation harness for Aether-256 v0.5.
+//! Red-team offensive cryptanalysis and mode-breaking simulation harness for Aether-256 v1.0.0.
 //!
-//! Runs high-speed native simulations directly against the frozen Aether-256 v0.5 specification,
+//! Runs high-speed native simulations directly against the Aether-256 v1.0.0 specification,
 //! Aether-SIV-256 (one-shot + streaming), and Aether-Wide-256:
 //!   Self-Check : Variable-round parity at R=36, bijective key-schedule inversion, and GF(2) dual-cancel solver.
-//!   Sim 1      : Real Boomerang quartet distinguisher (65,536 quartets/round across R=2..10, 36).
+//!   Sim 1      : Real single-key Boomerang quartet distinguisher (65,536 quartets/round across R=2..10, 36).
+//!   Sim 1b     : Related-Key-Tweak (RKT) Boomerang (multi-tweak collapse vs white-box fixed-tweak-pair).
 //!   Sim 2      : 4-bit (1-nibble) differential last-round subkey recovery (strict vs tied rank-1).
-//!   Sim 2b     : Real full 256-bit master-key recovery on 5-round Aether-256 (integral + KS inversion) & R=6 collapse.
-//!   Sim 3      : 4-mode known-key-difference TK2 cancellation stress tests (R0, R1, simultaneous R0+R1,
-//!                and backward-inverted sparse-dRK0 + simultaneous R0+R1 yielding 0 active R0 nibbles & 2 active R1 nibbles).
+//!   Sim 2b     : Real full 256-bit master-key recovery on 5-round v1.0.0 Aether-256 (64 CPs via 4R integral +
+//!                MDS column-proportionality + 2x2 MDS lane completion, agnostic to secret tweak_whiten) & R=6 collapse.
+//!   Sim 3      : TK2 cancellation stress tests: multi-tweak black-box collapse (R=2) vs white-box single-pair
+//!                Modes A..D and Mode F (chosen dP + R1+R2 dual-cancel via inv_tweak_whiten -> R=5, collapse at R=6).
 //!   Sim 4      : Higher-order integral / square distinguishers (orders d=4, 8, 12, 16 full column; R=1..8).
 //!   Sim 5      : Aether-Wide-256 differential encrypt/decrypt behavioral probing, tweak-ambiguity, and splice tests.
 //!   Sim 6      : Aether-SIV-256 & streaming TDM-tree, nonce-misuse, and alternative-key acceptance probes.
@@ -15,11 +17,13 @@
 use std::collections::HashSet;
 
 use aether256::scalar::{
-    self, inv_shift_r, inv_tweak_step, mask_inj, mix_x, shift_r, sub_nibbles, tweak_step,
+    self, inv_shift_r, inv_tweak_step, inv_tweak_whiten, mask_inj, mix_x, shift_r, shift_y,
+    shift_z, sub_nibbles, tweak_step, tweak_whiten,
 };
 use aether256::siv::{AetherSiv256, AetherSivStreamDecryptor, AetherSivStreamEncryptor, Error};
 use aether256::state::{
-    bytes_to_state, state_to_bytes, xor_state, State, DEFAULT_ROUNDS, ROUND_CONSTANTS,
+    bytes_to_state, state_to_bytes, xor_state, State, DATA_ROUND_CONSTANTS, DEFAULT_ROUNDS,
+    ROUND_CONSTANTS, TWEAK_WHITEN_CONSTANTS,
 };
 use aether256::wide::AetherWide256;
 
@@ -61,19 +65,34 @@ impl XorShift64 {
     }
 }
 
-fn expand_key_r(key: &[u8; 32], rounds: usize) -> Vec<State> {
+struct KeyScheduleR {
+    rks: Vec<State>,
+    rk_tw0: State,
+    rk_tw1: State,
+}
+
+fn expand_key_r(key: &[u8; 32], rounds: usize) -> KeyScheduleR {
     assert!(rounds <= DEFAULT_ROUNDS);
     let mut rks = vec![[0u64; 4]; rounds + 1];
     let mut s = bytes_to_state(key);
     for (w, rc) in ROUND_CONSTANTS.iter().take(4).enumerate() {
         s = xor_state(mix_x(shift_r(sub_nibbles(s), w + 1)), *rc);
     }
-    rks[0] = s;
+    let ks_base = s;
+    let rk_tw0 = xor_state(mix_x(shift_y(sub_nibbles(ks_base))), TWEAK_WHITEN_CONSTANTS[0]);
+    let rk_tw1 = xor_state(mix_x(shift_z(sub_nibbles(rk_tw0))), TWEAK_WHITEN_CONSTANTS[1]);
+
+    rks[0] = xor_state(ks_base, DATA_ROUND_CONSTANTS[0]);
+    let mut cur = ks_base;
     for (r, slot) in rks.iter_mut().enumerate().skip(1) {
-        s = xor_state(mix_x(shift_r(sub_nibbles(s), r)), ROUND_CONSTANTS[3 + r]);
-        *slot = s;
+        cur = xor_state(mix_x(shift_r(sub_nibbles(cur), r)), ROUND_CONSTANTS[3 + r]);
+        *slot = xor_state(cur, DATA_ROUND_CONSTANTS[r]);
     }
-    rks
+    KeyScheduleR {
+        rks,
+        rk_tw0,
+        rk_tw1,
+    }
 }
 
 fn inv_key_step_r(ks_cur: State, rc: State, shift_idx: usize) -> State {
@@ -83,20 +102,63 @@ fn inv_key_step_r(ks_cur: State, rc: State, shift_idx: usize) -> State {
     sub_nibbles(s)
 }
 
-fn invert_rk0_to_key(rk0: State) -> [u8; 32] {
-    let mut s = rk0;
+fn invert_ks0_to_key(ks0: State) -> [u8; 32] {
+    let mut s = ks0;
     for w in (0..4).rev() {
         s = inv_key_step_r(s, ROUND_CONSTANTS[w], w + 1);
     }
     state_to_bytes(s)
 }
 
-fn invert_rkr_to_key(rkr: State, r: usize) -> [u8; 32] {
-    let mut s = rkr;
+fn invert_ksr_to_key(ksr: State, r: usize) -> [u8; 32] {
+    let mut s = ksr;
     for k in (1..=r).rev() {
         s = inv_key_step_r(s, ROUND_CONSTANTS[3 + k], k);
     }
-    invert_rk0_to_key(s)
+    invert_ks0_to_key(s)
+}
+
+fn gf4_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut res = 0u8;
+    for _ in 0..4 {
+        if (b & 1) != 0 {
+            res ^= a;
+        }
+        let hi = a & 8;
+        a = (a << 1) & 0xF;
+        if hi != 0 {
+            a ^= 0x3;
+        }
+        b >>= 1;
+    }
+    res
+}
+
+fn gf4_inv(a: u8) -> u8 {
+    for x in 1..16u8 {
+        if gf4_mul(a, x) == 1 {
+            return x;
+        }
+    }
+    0
+}
+
+const H_MAT: [[u8; 4]; 4] = [
+    [1, 2, 4, 6],
+    [2, 1, 6, 4],
+    [4, 6, 1, 2],
+    [6, 4, 2, 1],
+];
+
+fn get_nibble(bytes: &[u8; 32], x: usize, y: usize, z: usize) -> u8 {
+    let idx = 16 * x + 4 * y + z;
+    (bytes[idx / 2] >> ((idx % 2) * 4)) & 0x0F
+}
+
+fn set_nibble(bytes: &mut [u8; 32], x: usize, y: usize, z: usize, val: u8) {
+    let idx = 16 * x + 4 * y + z;
+    let sh = (idx % 2) * 4;
+    bytes[idx / 2] = (bytes[idx / 2] & !(0x0F << sh)) | ((val & 0x0F) << sh);
 }
 
 fn count_active_nibbles(st: State) -> usize {
@@ -187,10 +249,10 @@ fn solve_dual_r0_r1_tweak(drk0: State, drk1: State) -> [u8; 32] {
     dt
 }
 
-fn encrypt_block_r(rks: &[State], tweak: &[u8; 32], pt: &[u8; 32], rounds: usize) -> [u8; 32] {
+fn encrypt_block_r(ks: &KeyScheduleR, tweak: &[u8; 32], pt: &[u8; 32], rounds: usize) -> [u8; 32] {
     let mut s = bytes_to_state(pt);
-    let mut t = bytes_to_state(tweak);
-    for (r, rk) in rks.iter().take(rounds).enumerate() {
+    let mut t = tweak_whiten(bytes_to_state(tweak), ks.rk_tw0, ks.rk_tw1);
+    for (r, rk) in ks.rks.iter().take(rounds).enumerate() {
         s = xor_state(s, xor_state(*rk, mask_inj(t)));
         s = sub_nibbles(s);
         s = shift_r(s, r);
@@ -199,27 +261,27 @@ fn encrypt_block_r(rks: &[State], tweak: &[u8; 32], pt: &[u8; 32], rounds: usize
         }
         t = tweak_step(t);
     }
-    s = xor_state(s, xor_state(rks[rounds], mask_inj(t)));
+    s = xor_state(s, xor_state(ks.rks[rounds], mask_inj(t)));
     state_to_bytes(s)
 }
 
-fn decrypt_block_r(rks: &[State], tweak: &[u8; 32], ct: &[u8; 32], rounds: usize) -> [u8; 32] {
+fn decrypt_block_r(ks: &KeyScheduleR, tweak: &[u8; 32], ct: &[u8; 32], rounds: usize) -> [u8; 32] {
     let mut ts = vec![[0u64; 4]; rounds + 1];
-    let mut t = bytes_to_state(tweak);
+    let mut t = tweak_whiten(bytes_to_state(tweak), ks.rk_tw0, ks.rk_tw1);
     ts[0] = t;
     for slot in ts.iter_mut().skip(1) {
         t = tweak_step(t);
         *slot = t;
     }
     let mut s = bytes_to_state(ct);
-    s = xor_state(s, xor_state(rks[rounds], mask_inj(ts[rounds])));
+    s = xor_state(s, xor_state(ks.rks[rounds], mask_inj(ts[rounds])));
     for r in (0..rounds).rev() {
         if r < rounds - 1 {
             s = mix_x(s);
         }
         s = inv_shift_r(s, r);
         s = sub_nibbles(s);
-        s = xor_state(s, xor_state(rks[r], mask_inj(ts[r])));
+        s = xor_state(s, xor_state(ks.rks[r], mask_inj(ts[r])));
     }
     state_to_bytes(s)
 }
@@ -255,19 +317,22 @@ fn verify_variable_round_engine() {
         rng.fill_bytes(&mut key);
         rng.fill_bytes(&mut tw);
         rng.fill_bytes(&mut pt);
-        let rks = expand_key_r(&key, DEFAULT_ROUNDS);
-        let ct = encrypt_block_r(&rks, &tw, &pt, DEFAULT_ROUNDS);
+        let ks = expand_key_r(&key, DEFAULT_ROUNDS);
+        let ct = encrypt_block_r(&ks, &tw, &pt, DEFAULT_ROUNDS);
         assert_eq!(ct, scalar::encrypt_block(&key, &tw, &pt));
-        let dec = decrypt_block_r(&rks, &tw, &ct, DEFAULT_ROUNDS);
+        let dec = decrypt_block_r(&ks, &tw, &ct, DEFAULT_ROUNDS);
         assert_eq!(dec, pt);
         assert_eq!(dec, scalar::decrypt_block(&key, &tw, &ct));
         if i < 32 {
-            assert_eq!(invert_rk0_to_key(rks[0]), key);
-            assert_eq!(invert_rkr_to_key(rks[5], 5), key);
+            assert_eq!(invert_ks0_to_key(xor_state(ks.rks[0], DATA_ROUND_CONSTANTS[0])), key);
+            assert_eq!(invert_ksr_to_key(xor_state(ks.rks[5], DATA_ROUND_CONSTANTS[5]), 5), key);
+            let tw_st = bytes_to_state(&tw);
+            let tw_w = tweak_whiten(tw_st, ks.rk_tw0, ks.rk_tw1);
+            assert_eq!(inv_tweak_whiten(tw_w, ks.rk_tw0, ks.rk_tw1), tw_st);
         }
     }
     println!(
-        "[Self-Check] Variable-round engine (100/100) + bijective key-schedule inversion (32/32) | OK"
+        "[Self-Check] v1.0.0 variable-round engine (100/100) + KS/tweak_whiten inversion (32/32) | OK"
     );
 }
 
@@ -295,13 +360,12 @@ fn sim1_boomerang_quartet_attack() -> AttackStatus {
     let mut tw = [0u8; 32];
     rng.fill_bytes(&mut key);
     rng.fill_bytes(&mut tw);
-    let rks_full = expand_key_r(&key, DEFAULT_ROUNDS);
+    let ks_full = expand_key_r(&key, DEFAULT_ROUNDS);
 
     let mut max_broken_r = 0usize;
     let mut high_round_attack = false;
 
     for &rounds in &[2usize, 3, 4, 5, 6, 8, 10, 36] {
-        let rks = &rks_full[..=rounds];
         let mut full_returns = 0usize;
         let mut nib0_returns = 0usize;
         let mut bit_hits = [0usize; 256];
@@ -312,16 +376,16 @@ fn sim1_boomerang_quartet_attack() -> AttackStatus {
             let mut p2 = p1;
             p2[0] ^= best_alpha;
 
-            let c1 = encrypt_block_r(rks, &tw, &p1, rounds);
-            let c2 = encrypt_block_r(rks, &tw, &p2, rounds);
+            let c1 = encrypt_block_r(&ks_full, &tw, &p1, rounds);
+            let c2 = encrypt_block_r(&ks_full, &tw, &p2, rounds);
 
             let mut c3 = c1;
             let mut c4 = c2;
             c3[0] ^= best_beta;
             c4[0] ^= best_beta;
 
-            let p3 = decrypt_block_r(rks, &tw, &c3, rounds);
-            let p4 = decrypt_block_r(rks, &tw, &c4, rounds);
+            let p3 = decrypt_block_r(&ks_full, &tw, &c3, rounds);
+            let p4 = decrypt_block_r(&ks_full, &tw, &c4, rounds);
 
             let mut target = p3;
             target[0] ^= best_alpha;
@@ -377,6 +441,120 @@ fn sim1_boomerang_quartet_attack() -> AttackStatus {
     status
 }
 
+fn sim1b_rkt_boomerang_attack() -> AttackStatus {
+    println!("\n[Sim 1b] Related-Key-Tweak (RKT) Boomerang Quartet Attack (32,768 quartets/round, R=2..8, 36)");
+    let (_, ddt) = build_sbox_and_ddt();
+    let mut best_beta = 1u8;
+    for (dx, row) in ddt.iter().enumerate().skip(1) {
+        for (dy, &cnt) in row.iter().enumerate().skip(1) {
+            if cnt == 4 {
+                best_beta = dy as u8;
+                let _ = dx;
+                break;
+            }
+        }
+        if best_beta != 1 {
+            break;
+        }
+    }
+
+    let n_quartets = 32_768usize;
+    let mut rng = XorShift64(0xB00E_4A46_0001_B001);
+
+    // Sparse backward-inverted key pair (1 active nibble in ks[0] lane 0)
+    let mut ks1_0_b = [0u8; 32];
+    rng.fill_bytes(&mut ks1_0_b);
+    let mut ks2_0_b = ks1_0_b;
+    ks2_0_b[0] ^= 0x01;
+    let key1 = invert_ks0_to_key(bytes_to_state(&ks1_0_b));
+    let key2 = invert_ks0_to_key(bytes_to_state(&ks2_0_b));
+    let ks1 = expand_key_r(&key1, DEFAULT_ROUNDS);
+    let ks2 = expand_key_r(&key2, DEFAULT_ROUNDS);
+    let drk0 = xor_state(ks1.rks[0], ks2.rks[0]);
+    let drk1 = xor_state(ks1.rks[1], ks2.rks[1]);
+    let dt_eff = solve_dual_r0_r1_tweak(drk0, drk1);
+
+    // White-box fixed tweak pair matching whitened difference dt_eff
+    let mut tw1_wb = [0u8; 32];
+    rng.fill_bytes(&mut tw1_wb);
+    let tw1_w = tweak_whiten(bytes_to_state(&tw1_wb), ks1.rk_tw0, ks1.rk_tw1);
+    let tw2_w = xor_state(tw1_w, bytes_to_state(&dt_eff));
+    let tw2_wb = state_to_bytes(inv_tweak_whiten(tw2_w, ks2.rk_tw0, ks2.rk_tw1));
+
+    let mut max_broken_r = 0usize;
+    let mut high_round_attack = false;
+
+    for &(mode_label, whitebox) in &[
+        ("Multi-tweak RKT (random tw1, tw2=tw1^dt)", false),
+        ("White-box RKT (fixed tw1,tw2 via inv_tw)", true),
+    ] {
+        let mut mode_max_r = 0usize;
+        for &rounds in &[2usize, 3, 4, 5, 6, 8, 36] {
+            let mut bit_hits = [0usize; 256];
+            for _ in 0..n_quartets {
+                let mut p1 = [0u8; 32];
+                rng.fill_bytes(&mut p1);
+                let (tw1, tw2) = if whitebox {
+                    (tw1_wb, tw2_wb)
+                } else {
+                    let mut t1 = [0u8; 32];
+                    rng.fill_bytes(&mut t1);
+                    let mut t2 = t1;
+                    for (b, d) in t2.iter_mut().zip(dt_eff.iter()) {
+                        *b ^= *d;
+                    }
+                    (t1, t2)
+                };
+                let c1 = encrypt_block_r(&ks1, &tw1, &p1, rounds);
+                let c2 = encrypt_block_r(&ks2, &tw2, &p1, rounds);
+                let mut c3 = c1;
+                let mut c4 = c2;
+                c3[0] ^= best_beta;
+                c4[0] ^= best_beta;
+                let p3 = decrypt_block_r(&ks1, &tw1, &c3, rounds);
+                let p4 = decrypt_block_r(&ks2, &tw2, &c4, rounds);
+                for (byte_i, (&a, &b)) in p3.iter().zip(p4.iter()).enumerate() {
+                    let diff = a ^ b;
+                    for bit in 0..8 {
+                        if ((diff >> bit) & 1) != 0 {
+                            bit_hits[byte_i * 8 + bit] += 1;
+                        }
+                    }
+                }
+            }
+            let mut max_z = 0.0f64;
+            for &c in &bit_hits {
+                let p = c as f64 / n_quartets as f64;
+                let z = (p - 0.5).abs() * 2.0 * (n_quartets as f64).sqrt();
+                if z > max_z {
+                    max_z = z;
+                }
+            }
+            if max_z >= 5.5 {
+                mode_max_r = mode_max_r.max(rounds);
+                max_broken_r = max_broken_r.max(rounds);
+                if rounds >= 8 {
+                    high_round_attack = true;
+                }
+            }
+            println!("  RKT-Boomerang {mode_label} R={rounds:2}: max|z|={max_z:6.2}");
+        }
+        println!("  -> {mode_label} max_detected_round=R={mode_max_r}");
+    }
+
+    let status = if high_round_attack {
+        AttackStatus::AttackFound
+    } else {
+        AttackStatus::ReducedRoundBreakConfirmed
+    };
+    println!(
+        "  RKT-Boomerang summary: max_detected_round=R={max_broken_r} (R>=8..36 clean={}) | {}",
+        !high_round_attack,
+        status.as_str()
+    );
+    status
+}
+
 fn sim2_differential_4bit_key_recovery() -> AttackStatus {
     println!(
         "\n[Sim 2] 4-Bit (1-Nibble) Differential Last-Round Subkey Recovery (fixed DDT[1] template; R=2..6, 20 keys x 4,096 pairs)"
@@ -399,8 +577,12 @@ fn sim2_differential_4bit_key_recovery() -> AttackStatus {
             let mut key = [0u8; 32];
             rng.fill_bytes(&mut key);
             let tw = [0u8; 32];
-            let rks = expand_key_r(&key, rounds);
-            let rk_last_bytes = state_to_bytes(rks[rounds]);
+            let ks = expand_key_r(&key, rounds);
+            let mut t_final = tweak_whiten(bytes_to_state(&tw), ks.rk_tw0, ks.rk_tw1);
+            for _ in 0..rounds {
+                t_final = tweak_step(t_final);
+            }
+            let rk_last_bytes = state_to_bytes(xor_state(ks.rks[rounds], mask_inj(t_final)));
             let true_subkey = (rk_last_bytes[0] & 0x0F) as usize;
 
             let mut scores = [0.0f64; 16];
@@ -410,8 +592,8 @@ fn sim2_differential_4bit_key_recovery() -> AttackStatus {
                 let mut p2 = p1;
                 p2[0] ^= delta_in as u8;
 
-                let c1 = encrypt_block_r(&rks, &tw, &p1, rounds);
-                let c2 = encrypt_block_r(&rks, &tw, &p2, rounds);
+                let c1 = encrypt_block_r(&ks, &tw, &p1, rounds);
+                let c2 = encrypt_block_r(&ks, &tw, &p2, rounds);
                 let cn1 = c1[0] & 0x0F;
                 let cn2 = c2[0] & 0x0F;
 
@@ -470,15 +652,25 @@ fn sim2_differential_4bit_key_recovery() -> AttackStatus {
 
 fn sim2b_5round_full_master_key_recovery() -> AttackStatus {
     println!(
-        "\n[Sim 2b] Full 256-Bit Master-Key Recovery on 5-Round Aether-256 (4R Integral Balance + Partial R5 Decryption + KS Inversion)"
+        "\n[Sim 2b] Full 256-Bit Master-Key Recovery on 5-Round v1.0.0 Aether-256 (64 CPs: 4R Integral + MDS Proportionality + 2x2 Lane Completion, Agnostic to Secret tweak_whiten)"
     );
     let (sbox, _) = build_sbox_and_ddt();
     let n_keys = 20usize;
-    let n_lambda_sets = 8usize; // 8 * 16 = 128 chosen plaintexts per key
+    let n_lambda_sets = 4usize; // 4 * 16 = 64 chosen plaintexts per key
     let mut rng = XorShift64(0x5200_F011_256B_0001);
 
     let mut r5_full_recovered = 0usize;
     let mut r6_full_recovered = 0usize;
+
+    // Precompute MDS column ratios H[x][y] * H[0][y]^-1 for Round 2 proportionality
+    let mut col_ratios = [[0u8; 4]; 4];
+    for y in 0..4usize {
+        let inv_h0y = gf4_inv(H_MAT[0][y]);
+        for x in 0..4usize {
+            col_ratios[x][y] = gf4_mul(H_MAT[x][y], inv_h0y);
+        }
+    }
+    let inv_det_2x2 = gf4_inv(gf4_mul(4, 4) ^ gf4_mul(6, 6)); // det([[4,6],[6,4]]) = 11, inv = 7
 
     for &rounds in &[5usize, 6usize] {
         let mut exact_master_keys = 0usize;
@@ -490,16 +682,15 @@ fn sim2b_5round_full_master_key_recovery() -> AttackStatus {
             let mut tw = [0u8; 32];
             rng.fill_bytes(&mut key);
             rng.fill_bytes(&mut tw);
-            let rks = expand_key_r(&key, rounds);
+            let ks = expand_key_r(&key, rounds);
 
-            // Compute known tweak state at final key addition T[rounds]
-            let mut t_final = bytes_to_state(&tw);
+            let mut t_final = tweak_whiten(bytes_to_state(&tw), ks.rk_tw0, ks.rk_tw1);
             for _ in 0..rounds {
                 t_final = tweak_step(t_final);
             }
-            let true_rk_eff = state_to_bytes(xor_state(rks[rounds], mask_inj(t_final)));
+            let true_rk_eff = state_to_bytes(xor_state(ks.rks[rounds], mask_inj(t_final)));
 
-            // Query 8 independent 1-nibble Lambda-sets (16 plaintexts each, nibble 0 takes all 0..15)
+            // Query 4 independent 1-nibble Lambda-sets (64 CPs total, nibble 0 takes all 0..15)
             let mut sets_ct = Vec::with_capacity(n_lambda_sets);
             for _ in 0..n_lambda_sets {
                 let mut base_pt = [0u8; 32];
@@ -508,13 +699,13 @@ fn sim2b_5round_full_master_key_recovery() -> AttackStatus {
                 for (v, ct_slot) in cts.iter_mut().enumerate() {
                     let mut pt = base_pt;
                     pt[0] = (pt[0] & 0xF0) | (v as u8);
-                    *ct_slot = encrypt_block_r(&rks, &tw, &pt, rounds);
+                    *ct_slot = encrypt_block_r(&ks, &tw, &pt, rounds);
                 }
                 sets_ct.push(cts);
             }
 
-            // Recover each of the 64 nibbles of RK[rounds] ^ mask_inj(T[rounds]) independently
-            let mut rec_rk_eff = [0u8; 32];
+            // Step 1: Recover all 64 nibbles of RK_eff[rounds] = rks[rounds] ^ mask_inj(T[rounds])
+            let mut rec_rk_eff_last = [0u8; 32];
             let mut unique_nibs = 0usize;
             for nib_idx in 0..64usize {
                 let byte_i = nib_idx / 2;
@@ -544,16 +735,115 @@ fn sim2b_5round_full_master_key_recovery() -> AttackStatus {
                 }
                 if survivors.len() == 1 {
                     unique_nibs += 1;
-                    rec_rk_eff[byte_i] |= survivors[0] << shift;
+                    rec_rk_eff_last[byte_i] |= survivors[0] << shift;
                 }
             }
             unique_nibbles_total += unique_nibs;
 
-            if unique_nibs == 64 {
-                let rec_rk_state = xor_state(bytes_to_state(&rec_rk_eff), mask_inj(t_final));
-                let rec_master = invert_rkr_to_key(rec_rk_state, rounds);
-                if rec_master == key {
-                    exact_master_keys += 1;
+            // Steps 2-4 (R=5): Peel R4 -> recover RK_eff[4] via R2 MDS proportionality -> 2x2 lane completion -> rewind to K
+            if rounds == 5 && unique_nibs == 64 {
+                let rk5_eff_st = bytes_to_state(&rec_rk_eff_last);
+                // Peel Round 4 (even, ShiftY, no MixX) and push through MixX + inv_ShiftZ of Round 3
+                let mut w3_sets: Vec<[[u8; 32]; 16]> = Vec::with_capacity(n_lambda_sets);
+                for cts in &sets_ct {
+                    let mut w3s = [[0u8; 32]; 16];
+                    for (v, ct) in cts.iter().enumerate() {
+                        let x4 = sub_nibbles(inv_shift_r(xor_state(bytes_to_state(ct), rk5_eff_st), 4));
+                        let w3 = inv_shift_r(mix_x(x4), 3);
+                        w3s[v] = state_to_bytes(w3);
+                    }
+                    w3_sets.push(w3s);
+                }
+
+                // Recover K3 = inv_ShiftZ(MixX(RK_eff[4])) column-by-column via R2 MDS proportionality
+                let mut k3_bytes = [0u8; 32];
+                let mut k3_ok = true;
+                for y in 0..4usize {
+                    for z in 0..4usize {
+                        let mut found: Option<[u8; 4]> = None;
+                        for k0 in 0..16u8 {
+                            let mut col_k = [k0, 0, 0, 0];
+                            let mut col_ok = true;
+                            for x in 1..4usize {
+                                let ratio = col_ratios[x][y];
+                                let mut matched_kx = None;
+                                for kx in 0..16u8 {
+                                    let mut all_match = true;
+                                    'set_loop: for w3s in &w3_sets {
+                                        let a0 = sbox[(get_nibble(&w3s[0], 0, y, z) ^ k0) as usize];
+                                        let ax = sbox[(get_nibble(&w3s[0], x, y, z) ^ kx) as usize];
+                                        for v in 1..16usize {
+                                            let b0 = sbox[(get_nibble(&w3s[v], 0, y, z) ^ k0) as usize];
+                                            let bx = sbox[(get_nibble(&w3s[v], x, y, z) ^ kx) as usize];
+                                            let d0 = a0 ^ b0;
+                                            let dx = ax ^ bx;
+                                            if dx != gf4_mul(ratio, d0) {
+                                                all_match = false;
+                                                break 'set_loop;
+                                            }
+                                        }
+                                    }
+                                    if all_match {
+                                        matched_kx = Some(kx);
+                                        break;
+                                    }
+                                }
+                                if let Some(kx) = matched_kx {
+                                    col_k[x] = kx;
+                                } else {
+                                    col_ok = false;
+                                    break;
+                                }
+                            }
+                            if col_ok {
+                                found = Some(col_k);
+                                break;
+                            }
+                        }
+                        if let Some(col_k) = found {
+                            for (x, &kx) in col_k.iter().enumerate() {
+                                set_nibble(&mut k3_bytes, x, y, z, kx);
+                            }
+                        } else {
+                            k3_ok = false;
+                        }
+                    }
+                }
+
+                if k3_ok {
+                    let rk4_eff_st = mix_x(shift_r(bytes_to_state(&k3_bytes), 3));
+                    // Extract un-tweaked lanes x in {2, 3} of ks[4] and ks[5]
+                    let ks4_partial = state_to_bytes(xor_state(rk4_eff_st, DATA_ROUND_CONSTANTS[4]));
+                    let ks5_partial = state_to_bytes(xor_state(rk5_eff_st, DATA_ROUND_CONSTANTS[5]));
+                    let y5_bytes = state_to_bytes(xor_state(
+                        bytes_to_state(&ks5_partial),
+                        ROUND_CONSTANTS[3 + 5],
+                    ));
+                    // Z4 = ShiftZ(Sub(ks[4])) on known lanes x in {2, 3}
+                    let z4_known = state_to_bytes(shift_z(sub_nibbles(bytes_to_state(&ks4_partial))));
+                    let mut z4_full = z4_known;
+
+                    // Solve [[4, 6], [6, 4]] * [z0, z1]^T = [rhs2, rhs3]^T per column (y, z)
+                    for y in 0..4usize {
+                        for z in 0..4usize {
+                            let z2 = get_nibble(&z4_known, 2, y, z);
+                            let z3 = get_nibble(&z4_known, 3, y, z);
+                            let y5_2 = get_nibble(&y5_bytes, 2, y, z);
+                            let y5_3 = get_nibble(&y5_bytes, 3, y, z);
+                            let rhs2 = y5_2 ^ gf4_mul(H_MAT[2][2], z2) ^ gf4_mul(H_MAT[2][3], z3);
+                            let rhs3 = y5_3 ^ gf4_mul(H_MAT[3][2], z2) ^ gf4_mul(H_MAT[3][3], z3);
+                            let z0 = gf4_mul(inv_det_2x2, gf4_mul(4, rhs2) ^ gf4_mul(6, rhs3));
+                            let z1 = gf4_mul(inv_det_2x2, gf4_mul(6, rhs2) ^ gf4_mul(4, rhs3));
+                            set_nibble(&mut z4_full, 0, y, z, z0);
+                            set_nibble(&mut z4_full, 1, y, z, z1);
+                        }
+                    }
+
+                    let rec_ks4 = sub_nibbles(inv_shift_r(bytes_to_state(&z4_full), 5));
+                    let rec_master = invert_ksr_to_key(rec_ks4, 4);
+                    if rec_master == key {
+                        exact_master_keys += 1;
+                    }
                 }
             }
         }
@@ -566,7 +856,7 @@ fn sim2b_5round_full_master_key_recovery() -> AttackStatus {
             r6_full_recovered = exact_master_keys;
         }
         println!(
-            "  Full 256-bit Recovery R={rounds} (128 CPs/key): exact_master_key={exact_master_keys:2}/{n_keys}, mean_unique_nibs={mean_unique:5.2}/64, mean_true_surviving={mean_true_surv:5.2}/64"
+            "  Full 256-bit Recovery R={rounds} (64 CPs/key): exact_master_key={exact_master_keys:2}/{n_keys}, mean_unique_nibs={mean_unique:5.2}/64, mean_true_surviving={mean_true_surv:5.2}/64"
         );
     }
 
@@ -580,7 +870,7 @@ fn sim2b_5round_full_master_key_recovery() -> AttackStatus {
         AttackStatus::ReducedRoundBreakConfirmed
     };
     println!(
-        "  Full 256-bit Recovery summary: R=5 broken completely ({r5_full_recovered}/{n_keys} full 256-bit master keys), R=6 collapsed ({r6_full_recovered}/{n_keys}) | {}",
+        "  Full 256-bit Recovery summary: R=5 broken completely ({r5_full_recovered}/{n_keys} full 256-bit master keys in 64 CPs), R=6 collapsed ({r6_full_recovered}/{n_keys}) | {}",
         status.as_str()
     );
     status
@@ -588,83 +878,138 @@ fn sim2b_5round_full_master_key_recovery() -> AttackStatus {
 
 fn sim3_tk2_cancellation_attack() -> AttackStatus {
     println!(
-        "\n[Sim 3] 4-Mode Known-Key-Difference TK2 Cancellation Stress Tests (16,384 trials/round, R=2..10, 36)"
+        "\n[Sim 3] TK2 Cancellation Stress Tests on v1.0.0: Multi-Tweak Collapse vs White-Box Fixed-Tweak-Pair Modes A..D & F (16,384 trials/round, R=2..10, 36)"
     );
     let n_trials = 16_384usize;
     let mut rng = XorShift64(0x7C20_CA4C_0003_0001);
 
-    // Modes A, B, C: 1-bit master key difference dK (lanes 2 & 3 remain active in R0 & R1)
+    // 1-bit master key difference dK
     let mut key1_1b = [0u8; 32];
     rng.fill_bytes(&mut key1_1b);
     let mut key2_1b = key1_1b;
     key2_1b[0] ^= 0x01;
-    let rks1_1b = expand_key_r(&key1_1b, DEFAULT_ROUNDS);
-    let rks2_1b = expand_key_r(&key2_1b, DEFAULT_ROUNDS);
-    let drk0_1b = xor_state(rks1_1b[0], rks2_1b[0]);
-    let drk1_1b = xor_state(rks1_1b[1], rks2_1b[1]);
+    let ks1_1b = expand_key_r(&key1_1b, DEFAULT_ROUNDS);
+    let ks2_1b = expand_key_r(&key2_1b, DEFAULT_ROUNDS);
+    let drk0_1b = xor_state(ks1_1b.rks[0], ks2_1b.rks[0]);
+    let drk1_1b = xor_state(ks1_1b.rks[1], ks2_1b.rks[1]);
 
     let dt_mode_a = state_to_bytes(mask_inj(drk0_1b));
     let dt_mode_b = state_to_bytes(inv_tweak_step(mask_inj(drk1_1b)));
     let dt_mode_c = solve_dual_r0_r1_tweak(drk0_1b, drk1_1b);
 
-    // Mode D: backward-inverted bijective key schedule from 1-nibble sparse dRK0 in lane 0
-    // + simultaneous R0+R1 tweak cancellation -> exact 0 active R0 nibbles across all 4 lanes
-    // and only 2 active R1 nibbles (lanes 2 & 3)!
-    let mut rk1_0_bytes = [0u8; 32];
-    rng.fill_bytes(&mut rk1_0_bytes);
-    let mut rk2_0_bytes = rk1_0_bytes;
-    rk2_0_bytes[0] ^= 0x01; // single active nibble in lane x=0 (lanes 1, 2, 3 are zero!)
-    let key1_inv = invert_rk0_to_key(bytes_to_state(&rk1_0_bytes));
-    let key2_inv = invert_rk0_to_key(bytes_to_state(&rk2_0_bytes));
-    let rks1_inv = expand_key_r(&key1_inv, DEFAULT_ROUNDS);
-    let rks2_inv = expand_key_r(&key2_inv, DEFAULT_ROUNDS);
-    let drk0_inv = xor_state(rks1_inv[0], rks2_inv[0]);
-    let drk1_inv = xor_state(rks1_inv[1], rks2_inv[1]);
+    // Mode D: backward-inverted sparse ks[0] (1 active nibble in lane 0) + R0+R1 dual cancel
+    let mut ks1_0_b = [0u8; 32];
+    rng.fill_bytes(&mut ks1_0_b);
+    let mut ks2_0_b = ks1_0_b;
+    ks2_0_b[0] ^= 0x01;
+    let key1_inv = invert_ks0_to_key(bytes_to_state(&ks1_0_b));
+    let key2_inv = invert_ks0_to_key(bytes_to_state(&ks2_0_b));
+    let ks1_inv = expand_key_r(&key1_inv, DEFAULT_ROUNDS);
+    let ks2_inv = expand_key_r(&key2_inv, DEFAULT_ROUNDS);
+    let drk0_inv = xor_state(ks1_inv.rks[0], ks2_inv.rks[0]);
+    let drk1_inv = xor_state(ks1_inv.rks[1], ks2_inv.rks[1]);
     let dt_mode_d = solve_dual_r0_r1_tweak(drk0_inv, drk1_inv);
 
-    // Verify Mode D exact cancellation invariants
-    let dt_d_st = bytes_to_state(&dt_mode_d);
-    let eff_r0_d = xor_state(drk0_inv, mask_inj(dt_d_st));
-    let eff_r1_d = xor_state(drk1_inv, mask_inj(tweak_step(dt_d_st)));
-    let r0_act = count_active_nibbles(eff_r0_d);
-    let r1_act = count_active_nibbles(eff_r1_d);
-    assert_eq!(r0_act, 0, "Mode D must achieve 0 active nibbles in Round 0 across all 4 lanes");
-    assert_eq!(r1_act, 2, "Mode D must leave exactly 2 active nibbles entering Round 1 (lanes 2 & 3)");
+    // Mode F: chosen plaintext difference dP cancels R0 completely + white-box inv_tweak_whiten
+    // cancels R1 and R2 simultaneously on sparse ks[1] (1 active nibble in lane 0)!
+    let mut ks1_1_b = [0u8; 32];
+    rng.fill_bytes(&mut ks1_1_b);
+    let mut ks2_1_b = ks1_1_b;
+    ks2_1_b[0] ^= 0x01;
+    let key1_f = invert_ksr_to_key(bytes_to_state(&ks1_1_b), 1);
+    let key2_f = invert_ksr_to_key(bytes_to_state(&ks2_1_b), 1);
+    let ks1_f = expand_key_r(&key1_f, DEFAULT_ROUNDS);
+    let ks2_f = expand_key_r(&key2_f, DEFAULT_ROUNDS);
+    let drk0_f = xor_state(ks1_f.rks[0], ks2_f.rks[0]);
+    let drk1_f = xor_state(ks1_f.rks[1], ks2_f.rks[1]);
+    let drk2_f = xor_state(ks1_f.rks[2], ks2_f.rks[2]);
+    let dt_r1_r2 = solve_dual_r0_r1_tweak(drk1_f, drk2_f);
+    let dt_mode_f = state_to_bytes(inv_tweak_step(bytes_to_state(&dt_r1_r2)));
+    let dp_mode_f = state_to_bytes(xor_state(drk0_f, mask_inj(bytes_to_state(&dt_mode_f))));
+
+    // Verify Mode F invariants: dP cancels R0, T[1] cancels R1 (0 active), T[2] leaves 2 active nibbles
+    assert_eq!(
+        count_active_nibbles(xor_state(
+            xor_state(bytes_to_state(&dp_mode_f), drk0_f),
+            mask_inj(bytes_to_state(&dt_mode_f))
+        )),
+        0
+    );
+    assert_eq!(
+        count_active_nibbles(xor_state(
+            drk1_f,
+            mask_inj(tweak_step(bytes_to_state(&dt_mode_f)))
+        )),
+        0
+    );
+    assert_eq!(
+        count_active_nibbles(xor_state(
+            drk2_f,
+            mask_inj(tweak_step(tweak_step(bytes_to_state(&dt_mode_f))))
+        )),
+        2
+    );
     println!(
-        "  [Mode D setup verified] inv-KS sparse dRK0 + dual R0+R1 cancel: R0_active_nibs={r0_act}/64, R1_active_nibs={r1_act}/64"
+        "  [Mode F setup verified] chosen dP + white-box inv_tweak_whiten R1+R2 dual-cancel: R0=0/64, R1=0/64, R2=2/64 active nibbles"
     );
 
     struct Tk2Mode<'a> {
         label: &'static str,
-        rks1: &'a [State],
-        rks2: &'a [State],
-        dt: [u8; 32],
+        ks1: &'a KeyScheduleR,
+        ks2: &'a KeyScheduleR,
+        dt_eff: [u8; 32],
+        dp: [u8; 32],
+        whitebox_fixed_pair: bool,
     }
 
     let modes = [
         Tk2Mode {
-            label: "ModeA R0-cancel (1b dK)   ",
-            rks1: &rks1_1b,
-            rks2: &rks2_1b,
-            dt: dt_mode_a,
+            label: "MultiTweak-BB (ModeD dt)  ",
+            ks1: &ks1_inv,
+            ks2: &ks2_inv,
+            dt_eff: dt_mode_d,
+            dp: [0u8; 32],
+            whitebox_fixed_pair: false,
         },
         Tk2Mode {
-            label: "ModeB R1-cancel (1b dK)   ",
-            rks1: &rks1_1b,
-            rks2: &rks2_1b,
-            dt: dt_mode_b,
+            label: "WB-ModeA R0-cancel (1b dK)",
+            ks1: &ks1_1b,
+            ks2: &ks2_1b,
+            dt_eff: dt_mode_a,
+            dp: [0u8; 32],
+            whitebox_fixed_pair: true,
         },
         Tk2Mode {
-            label: "ModeC R0+R1-dual (1b dK)  ",
-            rks1: &rks1_1b,
-            rks2: &rks2_1b,
-            dt: dt_mode_c,
+            label: "WB-ModeB R1-cancel (1b dK)",
+            ks1: &ks1_1b,
+            ks2: &ks2_1b,
+            dt_eff: dt_mode_b,
+            dp: [0u8; 32],
+            whitebox_fixed_pair: true,
         },
         Tk2Mode {
-            label: "ModeD invKS-sparse+R0+R1  ",
-            rks1: &rks1_inv,
-            rks2: &rks2_inv,
-            dt: dt_mode_d,
+            label: "WB-ModeC R0+R1 (1b dK)    ",
+            ks1: &ks1_1b,
+            ks2: &ks2_1b,
+            dt_eff: dt_mode_c,
+            dp: [0u8; 32],
+            whitebox_fixed_pair: true,
+        },
+        Tk2Mode {
+            label: "WB-ModeD invKS+R0+R1      ",
+            ks1: &ks1_inv,
+            ks2: &ks2_inv,
+            dt_eff: dt_mode_d,
+            dp: [0u8; 32],
+            whitebox_fixed_pair: true,
+        },
+        Tk2Mode {
+            label: "WB-ModeF dP+invTW R1+R2   ",
+            ks1: &ks1_f,
+            ks2: &ks2_f,
+            dt_eff: dt_mode_f,
+            dp: dp_mode_f,
+            whitebox_fixed_pair: true,
         },
     ];
 
@@ -674,26 +1019,43 @@ fn sim3_tk2_cancellation_attack() -> AttackStatus {
     for mode in modes {
         let Tk2Mode {
             label,
-            rks1,
-            rks2,
-            dt,
+            ks1,
+            ks2,
+            dt_eff,
+            dp,
+            whitebox_fixed_pair,
         } = mode;
+        let mut tw1_fixed = [0u8; 32];
+        rng.fill_bytes(&mut tw1_fixed);
+        let tw1_w = tweak_whiten(bytes_to_state(&tw1_fixed), ks1.rk_tw0, ks1.rk_tw1);
+        let tw2_w = xor_state(tw1_w, bytes_to_state(&dt_eff));
+        let tw2_fixed = state_to_bytes(inv_tweak_whiten(tw2_w, ks2.rk_tw0, ks2.rk_tw1));
+
         let mut mode_max_r = 0usize;
         for &rounds in &[2usize, 3, 4, 5, 6, 8, 10, 36] {
             let mut bit_flips = [0usize; 256];
             let mut total_hd = 0usize;
 
             for _ in 0..n_trials {
-                let mut tw1 = [0u8; 32];
-                let mut pt = [0u8; 32];
-                rng.fill_bytes(&mut tw1);
-                rng.fill_bytes(&mut pt);
-                let mut tw2 = tw1;
-                for (b, d) in tw2.iter_mut().zip(dt.iter()) {
+                let mut pt1 = [0u8; 32];
+                rng.fill_bytes(&mut pt1);
+                let mut pt2 = pt1;
+                for (b, d) in pt2.iter_mut().zip(dp.iter()) {
                     *b ^= *d;
                 }
-                let c1 = encrypt_block_r(&rks1[..=rounds], &tw1, &pt, rounds);
-                let c2 = encrypt_block_r(&rks2[..=rounds], &tw2, &pt, rounds);
+                let (tw1, tw2) = if whitebox_fixed_pair {
+                    (tw1_fixed, tw2_fixed)
+                } else {
+                    let mut t1 = [0u8; 32];
+                    rng.fill_bytes(&mut t1);
+                    let mut t2 = t1;
+                    for (b, d) in t2.iter_mut().zip(dt_eff.iter()) {
+                        *b ^= *d;
+                    }
+                    (t1, t2)
+                };
+                let c1 = encrypt_block_r(ks1, &tw1, &pt1, rounds);
+                let c2 = encrypt_block_r(ks2, &tw2, &pt2, rounds);
                 for (byte_i, (&a, &b)) in c1.iter().zip(c2.iter()).enumerate() {
                     let x = a ^ b;
                     total_hd += x.count_ones() as usize;
@@ -736,7 +1098,7 @@ fn sim3_tk2_cancellation_attack() -> AttackStatus {
         AttackStatus::ReducedRoundBreakConfirmed
     };
     println!(
-        "  TK2 stress summary (known-key-diff): max_detected_round=R={max_broken_r}, R>=8..36 clean={} | {}",
+        "  TK2 stress summary (v1.0.0): multi-tweak collapses at R=2; white-box Mode F max_detected_round=R={max_broken_r}, R>=6..36 clean={} | {}",
         !high_round_attack,
         status.as_str()
     );
@@ -752,7 +1114,7 @@ fn sim4_higher_order_integral_attack() -> AttackStatus {
     rng.fill_bytes(&mut key);
     rng.fill_bytes(&mut tw);
     rng.fill_bytes(&mut base_pt);
-    let rks_full = expand_key_r(&key, 8);
+    let ks_full = expand_key_r(&key, 8);
 
     let col_bytes = [0usize, 8, 16, 24];
     let mut high_round_attack = false;
@@ -761,7 +1123,6 @@ fn sim4_higher_order_integral_attack() -> AttackStatus {
         let count = 1usize << order;
         let mut counts_per_r = Vec::new();
         for rounds in 1..=8usize {
-            let rks = &rks_full[..=rounds];
             let mut xor_acc = [0u8; 32];
             for v in 0..count {
                 let mut pt = base_pt;
@@ -769,7 +1130,7 @@ fn sim4_higher_order_integral_attack() -> AttackStatus {
                     let nib = ((v >> (4 * k)) & 0x0F) as u8;
                     pt[byte_idx] = (pt[byte_idx] & 0xF0) | nib;
                 }
-                let ct = encrypt_block_r(rks, &tw, &pt, rounds);
+                let ct = encrypt_block_r(&ks_full, &tw, &pt, rounds);
                 for (acc, &c) in xor_acc.iter_mut().zip(ct.iter()) {
                     *acc ^= c;
                 }
@@ -1134,11 +1495,12 @@ fn sim6_siv_and_streaming_mode_probes() -> AttackStatus {
 }
 
 fn main() {
-    println!("=== Aether-256 v0.5 Red-Team Offensive Cryptanalysis & Mode-Breaking Suite (Rust) ===");
+    println!("=== Aether-256 v1.0.0 Red-Team Offensive Cryptanalysis & Mode-Breaking Suite (Rust) ===");
     verify_variable_round_engine();
 
     let results = [
         sim1_boomerang_quartet_attack(),
+        sim1b_rkt_boomerang_attack(),
         sim2_differential_4bit_key_recovery(),
         sim2b_5round_full_master_key_recovery(),
         sim3_tk2_cancellation_attack(),

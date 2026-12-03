@@ -72,15 +72,15 @@ fn test_gpu_ctr_and_siv_bit_exact_parity() {
         Err(e) => panic!("Unexpected GPU init failure: {e}"),
     };
 
-    // 1. Frozen Aether-256 v0.5 SIV-TV1 vector exact on GPU
+    // 1. Official Aether-256 v1.0.0 SIV-TV1 vector exact on GPU
     let key: [u8; 32] = core::array::from_fn(|i| i as u8);
     let nonce: [u8; 32] = core::array::from_fn(|i| 0x80 + i as u8);
-    let ad = b"Aether-256-v0.5-AD";
-    let pt = b"Deterministic SIV payload for v0.5 reference verification.";
+    let ad = b"Aether-256-v1.0.0-AD";
+    let pt = b"Deterministic SIV payload for v1.0.0 reference verification.";
     let expected_ct = decode_hex(
-        "074757dbd680555720d839b543673202f8b42f26334fbb1d7917226e0a32cbc044e06b49d3741d3c24027a2028b8824a419cdd0dcdb7cb156fcd",
+        "41bcf79e186961fd9118a7a6141fec3dd3fa4bc120acb40f908ea4d8596d120db9ee1a3a62552e6fbe137335e9447ecf2c57bca41db9c6a43122d935",
     );
-    let expected_tag = decode_hex("27ef8930fd52b52bd5503567e08244011120f8f12c9205e94097bfb74b3d8664");
+    let expected_tag = decode_hex("7c7c413b341b88d97f440d7c541d121e42c3e656d7f5de52a6849db6c569da19");
     let (g_ct, g_tag) = gpu.siv_encrypt(&key, &nonce, ad, pt).unwrap();
     assert_eq!(g_ct, expected_ct, "GPU SIV-TV1 CT mismatch");
     assert_eq!(g_tag.as_slice(), expected_tag.as_slice(), "GPU SIV-TV1 TAG mismatch");

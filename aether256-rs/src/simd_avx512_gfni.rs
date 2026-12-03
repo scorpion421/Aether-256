@@ -1,14 +1,13 @@
-//! Horizontal 8x/16x AVX-512 + GFNI + VBMI2 bitslice kernel for Aether-256 v0.5/v0.6.
+//! Horizontal 8x/16x AVX-512 + GFNI + VBMI2 bitslice kernel for Aether-256 v1.0.0.
 //!
-//! Uses `vgf2p8affineqb` (`_mm512_gf2p8affine_epi64_epi8`) with merge-masking for `ShiftZ`
-//! (3 ops per plane) and `permute_word`, `vpshldw` (`_mm512_mask_shldi_epi16` from
-//! `avx512vbmi2`) for single-instruction 16-bit rotations in `ShiftY` (3 ops per plane) and
-//! `permute_word` (9 ops per plane), masked 32-bit tweak injection (freeing a ZMM register),
-//! pure AVX-512 vectorized pack/unpack, and 2-way interleaved 16-block CTR/TDM pipelines.
+//! Uses `vgf2p8affineqb` (`_mm512_gf2p8affine_epi64_epi8`) with merge-masking for `ShiftZ` /
+//! `InvShiftZ` (3 ops per plane) and `permute_word`, `vpshldw` (`_mm512_mask_shldi_epi16` from
+//! `avx512vbmi2`) for single-instruction 16-bit rotations in `ShiftY` / `InvShiftY` (3 ops per
+//! plane) and `permute_word` (9 ops per plane), masked 32-bit tweak injection, pure AVX-512
+//! vectorized pack/unpack, and 2-way interleaved 16-block encrypt/decrypt/CTR/TDM pipelines.
 //!
-//! 100% bit-identical to the frozen Aether-256 v0.5 specification (`TV1..TV5`, `SIV-TV1`,
-//! `SIV-STREAM-TV1`, `WIDE-TV1`) and strictly constant-time (zero data-dependent branches or
-//! memory accesses).
+//! 100% bit-identical to the Aether-256 v1.0.0 specification and strictly constant-time
+//! (zero data-dependent branches or memory accesses).
 
 #![allow(clippy::too_many_arguments)]
 
@@ -17,7 +16,7 @@ use core::arch::x86_64::*;
 use core::ptr::write_volatile;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use crate::state::{pack_plane16, State, DEFAULT_ROUNDS};
+use crate::state::{pack_plane16, RoundKeys, State, DEFAULT_ROUNDS};
 
 /// Four bit-planes, each holding 8 independent 64-bit block lanes `[b0..b7]`.
 pub type State8x = [__m512i; 4];
@@ -126,6 +125,26 @@ unsafe fn shift_y_8x_gfni(s: State8x, c: &GfniConsts) -> State8x {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
 #[inline]
+unsafe fn inv_shift_y_word_8x_gfni(w: __m512i, c: &GfniConsts) -> __m512i {
+    // 3-op InvShiftY: lane 0 identity, lane 1 rotl16(12), lane 2 rotl16(8), lane 3 rotl16(4).
+    let out = _mm512_mask_shldi_epi16::<12>(w, 0x2222_2222, w, w);
+    let out = _mm512_mask_shuffle_epi8(out, 0x3030_3030_3030_3030, w, c.swap_u16);
+    _mm512_mask_shldi_epi16::<4>(out, 0x8888_8888, w, w)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline]
+unsafe fn inv_shift_y_8x_gfni(s: State8x, c: &GfniConsts) -> State8x {
+    [
+        inv_shift_y_word_8x_gfni(s[0], c),
+        inv_shift_y_word_8x_gfni(s[1], c),
+        inv_shift_y_word_8x_gfni(s[2], c),
+        inv_shift_y_word_8x_gfni(s[3], c),
+    ]
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline]
 unsafe fn shift_z_word_8x_gfni(w: __m512i, c: &GfniConsts) -> __m512i {
     // 3-op ShiftZ using merge-masked vgf2p8affineqb across u16 lanes 1, 2, 3.
     let out = _mm512_mask_gf2p8affine_epi64_epi8::<0>(w, 0x0C0C_0C0C_0C0C_0C0C, w, c.m_rot4_1);
@@ -141,6 +160,26 @@ unsafe fn shift_z_8x_gfni(s: State8x, c: &GfniConsts) -> State8x {
         shift_z_word_8x_gfni(s[1], c),
         shift_z_word_8x_gfni(s[2], c),
         shift_z_word_8x_gfni(s[3], c),
+    ]
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline]
+unsafe fn inv_shift_z_word_8x_gfni(w: __m512i, c: &GfniConsts) -> __m512i {
+    // 3-op InvShiftZ: reuses GfniConsts swapping rotl4(3) on lane 1 and rotl4(1) on lane 3.
+    let out = _mm512_mask_gf2p8affine_epi64_epi8::<0>(w, 0x0C0C_0C0C_0C0C_0C0C, w, c.m_rot4_3);
+    let out = _mm512_mask_gf2p8affine_epi64_epi8::<0>(out, 0x3030_3030_3030_3030, w, c.m_rot4_2);
+    _mm512_mask_gf2p8affine_epi64_epi8::<0>(out, 0xC0C0_C0C0_C0C0_C0C0, w, c.m_rot4_1)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline]
+unsafe fn inv_shift_z_8x_gfni(s: State8x, c: &GfniConsts) -> State8x {
+    [
+        inv_shift_z_word_8x_gfni(s[0], c),
+        inv_shift_z_word_8x_gfni(s[1], c),
+        inv_shift_z_word_8x_gfni(s[2], c),
+        inv_shift_z_word_8x_gfni(s[3], c),
     ]
 }
 
@@ -211,15 +250,31 @@ unsafe fn tweak_step_8x_gfni(t: State8x, c: &GfniConsts) -> State8x {
     let m3 = mul_alpha_8x(m2);
     let m5 = mul_alpha_8x(mul_alpha_8x(m3));
 
-    let mut out = [_mm512_setzero_si512(); 4];
+    let mut mk = [_mm512_setzero_si512(); 4];
     let mut k = 0usize;
     while k < 4 {
-        let mk = blend4_u16_8x(m1[k], m2[k], m3[k], m5[k]);
-        let tap = _mm512_and_si512(_mm512_srli_epi64(mk, 60), c.one);
-        out[k] = _mm512_xor_si512(mk, tap);
+        mk[k] = blend4_u16_8x(m1[k], m2[k], m3[k], m5[k]);
         k += 1;
     }
-    out
+    let b0 = _mm512_and_si512(_mm512_srli_epi64(mk[0], 60), c.one);
+    let b1 = _mm512_and_si512(_mm512_srli_epi64(mk[1], 60), c.one);
+    let b2 = _mm512_and_si512(_mm512_srli_epi64(mk[2], 60), c.one);
+    let b3 = _mm512_and_si512(_mm512_srli_epi64(mk[3], 60), c.one);
+    [
+        _mm512_xor_si512(mk[0], b0),
+        _mm512_ternarylogic_epi64(mk[1], b0, b1, 0x96),
+        _mm512_xor_si512(mk[2], b3),
+        _mm512_ternarylogic_epi64(mk[3], b0, b2, 0x96),
+    ]
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline]
+unsafe fn tweak_whiten_8x_gfni(t_in: State8x, rks: &RoundKeys, c: &GfniConsts) -> State8x {
+    let rk0 = broadcast_state_8x(rks[DEFAULT_ROUNDS + 1]);
+    let rk1 = broadcast_state_8x(rks[DEFAULT_ROUNDS + 2]);
+    let t = mix_x_8x_gfni(shift_y_8x_gfni(sub_nibbles_8x_gfni(xor_state_8x(t_in, rk0)), c), c);
+    mix_x_8x_gfni(shift_z_8x_gfni(sub_nibbles_8x_gfni(xor_state_8x(t, rk1)), c), c)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
@@ -437,6 +492,15 @@ unsafe fn zeroize_state8x(s: &mut State8x) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
 #[inline]
+unsafe fn zeroize_zmm4(z: &mut [__m512i; 4]) {
+    for v in z.iter_mut() {
+        write_volatile(v as *mut __m512i, _mm512_setzero_si512());
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline]
 unsafe fn add_rk_tweak_8x(s: &mut State8x, rk: State8x, t: State8x) {
     let mut p = 0usize;
     while p < 4 {
@@ -448,13 +512,14 @@ unsafe fn add_rk_tweak_8x(s: &mut State8x, rk: State8x, t: State8x) {
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
-#[inline]
+#[inline(never)]
 unsafe fn encrypt_state_8x_gfni_with_consts(
-    rks: &[State; DEFAULT_ROUNDS + 1],
-    mut t: State8x,
+    rks: &RoundKeys,
+    t_in: State8x,
     mut s: State8x,
     c: &GfniConsts,
 ) -> State8x {
+    let mut t = tweak_whiten_8x_gfni(t_in, rks, c);
     let mut pair = 0usize;
     while pair < 17 {
         let r_even = pair * 2;
@@ -486,15 +551,17 @@ unsafe fn encrypt_state_8x_gfni_with_consts(
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
-#[inline]
+#[inline(never)]
 unsafe fn encrypt_state_16x_gfni_with_consts(
-    rks: &[State; DEFAULT_ROUNDS + 1],
-    mut t0: State8x,
+    rks: &RoundKeys,
+    t0_in: State8x,
     mut s0: State8x,
-    mut t1: State8x,
+    t1_in: State8x,
     mut s1: State8x,
     c: &GfniConsts,
 ) -> (State8x, State8x) {
+    let mut t0 = tweak_whiten_8x_gfni(t0_in, rks, c);
+    let mut t1 = tweak_whiten_8x_gfni(t1_in, rks, c);
     let mut pair = 0usize;
     while pair < 17 {
         let r_even = pair * 2;
@@ -553,9 +620,138 @@ unsafe fn encrypt_state_16x_gfni_with_consts(
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline(never)]
+unsafe fn decrypt_state_8x_gfni_with_consts(
+    rks: &RoundKeys,
+    t_in: State8x,
+    mut s: State8x,
+    c: &GfniConsts,
+) -> State8x {
+    let mut ts = [[_mm512_setzero_si512(); 4]; DEFAULT_ROUNDS + 1];
+    let mut t = tweak_whiten_8x_gfni(t_in, rks, c);
+    ts[0] = t;
+    let mut i = 0usize;
+    while i < DEFAULT_ROUNDS {
+        t = tweak_step_8x_gfni(t, c);
+        ts[i + 1] = t;
+        i += 1;
+    }
+
+    add_rk_tweak_8x(&mut s, broadcast_state_8x(rks[DEFAULT_ROUNDS]), ts[DEFAULT_ROUNDS]);
+
+    // Round 35 (odd, omits MixX)
+    s = sub_nibbles_8x_gfni(inv_shift_z_8x_gfni(s, c));
+    add_rk_tweak_8x(&mut s, broadcast_state_8x(rks[35]), ts[35]);
+
+    // Round 34 (even, with MixX)
+    s = sub_nibbles_8x_gfni(inv_shift_y_8x_gfni(mix_x_8x_gfni(s, c), c));
+    add_rk_tweak_8x(&mut s, broadcast_state_8x(rks[34]), ts[34]);
+
+    let mut pair = 17usize;
+    while pair > 0 {
+        pair -= 1;
+        let r_odd = pair * 2 + 1;
+        s = sub_nibbles_8x_gfni(inv_shift_z_8x_gfni(mix_x_8x_gfni(s, c), c));
+        add_rk_tweak_8x(&mut s, broadcast_state_8x(rks[r_odd]), ts[r_odd]);
+
+        let r_even = pair * 2;
+        s = sub_nibbles_8x_gfni(inv_shift_y_8x_gfni(mix_x_8x_gfni(s, c), c));
+        add_rk_tweak_8x(&mut s, broadcast_state_8x(rks[r_even]), ts[r_even]);
+    }
+
+    let mut z = 0usize;
+    while z <= DEFAULT_ROUNDS {
+        zeroize_state8x(&mut ts[z]);
+        z += 1;
+    }
+    zeroize_state8x(&mut t);
+    s
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline(never)]
+unsafe fn decrypt_state_16x_gfni_with_consts(
+    rks: &RoundKeys,
+    t0_in: State8x,
+    mut s0: State8x,
+    t1_in: State8x,
+    mut s1: State8x,
+    c: &GfniConsts,
+) -> (State8x, State8x) {
+    let mut ts0 = [[_mm512_setzero_si512(); 4]; DEFAULT_ROUNDS + 1];
+    let mut ts1 = [[_mm512_setzero_si512(); 4]; DEFAULT_ROUNDS + 1];
+    let mut t0 = tweak_whiten_8x_gfni(t0_in, rks, c);
+    let mut t1 = tweak_whiten_8x_gfni(t1_in, rks, c);
+    ts0[0] = t0;
+    ts1[0] = t1;
+    let mut i = 0usize;
+    while i < DEFAULT_ROUNDS {
+        t0 = tweak_step_8x_gfni(t0, c);
+        t1 = tweak_step_8x_gfni(t1, c);
+        ts0[i + 1] = t0;
+        ts1[i + 1] = t1;
+        i += 1;
+    }
+
+    let rk_last = broadcast_state_8x(rks[DEFAULT_ROUNDS]);
+    add_rk_tweak_8x(&mut s0, rk_last, ts0[DEFAULT_ROUNDS]);
+    add_rk_tweak_8x(&mut s1, rk_last, ts1[DEFAULT_ROUNDS]);
+
+    // Round 35 (odd, omits MixX)
+    s0 = sub_nibbles_8x_gfni(inv_shift_z_8x_gfni(s0, c));
+    s1 = sub_nibbles_8x_gfni(inv_shift_z_8x_gfni(s1, c));
+    let rk35 = broadcast_state_8x(rks[35]);
+    add_rk_tweak_8x(&mut s0, rk35, ts0[35]);
+    add_rk_tweak_8x(&mut s1, rk35, ts1[35]);
+
+    // Round 34 (even, with MixX)
+    s0 = sub_nibbles_8x_gfni(inv_shift_y_8x_gfni(mix_x_8x_gfni(s0, c), c));
+    s1 = sub_nibbles_8x_gfni(inv_shift_y_8x_gfni(mix_x_8x_gfni(s1, c), c));
+    let rk34 = broadcast_state_8x(rks[34]);
+    add_rk_tweak_8x(&mut s0, rk34, ts0[34]);
+    add_rk_tweak_8x(&mut s1, rk34, ts1[34]);
+
+    let mut pair = 17usize;
+    while pair > 0 {
+        pair -= 1;
+        let r_odd = pair * 2 + 1;
+        s0 = mix_x_8x_gfni(s0, c);
+        s1 = mix_x_8x_gfni(s1, c);
+        s0 = inv_shift_z_8x_gfni(s0, c);
+        s1 = inv_shift_z_8x_gfni(s1, c);
+        s0 = sub_nibbles_8x_gfni(s0);
+        s1 = sub_nibbles_8x_gfni(s1);
+        let rk_odd = broadcast_state_8x(rks[r_odd]);
+        add_rk_tweak_8x(&mut s0, rk_odd, ts0[r_odd]);
+        add_rk_tweak_8x(&mut s1, rk_odd, ts1[r_odd]);
+
+        let r_even = pair * 2;
+        s0 = mix_x_8x_gfni(s0, c);
+        s1 = mix_x_8x_gfni(s1, c);
+        s0 = inv_shift_y_8x_gfni(s0, c);
+        s1 = inv_shift_y_8x_gfni(s1, c);
+        s0 = sub_nibbles_8x_gfni(s0);
+        s1 = sub_nibbles_8x_gfni(s1);
+        let rk_even = broadcast_state_8x(rks[r_even]);
+        add_rk_tweak_8x(&mut s0, rk_even, ts0[r_even]);
+        add_rk_tweak_8x(&mut s1, rk_even, ts1[r_even]);
+    }
+
+    let mut z = 0usize;
+    while z <= DEFAULT_ROUNDS {
+        zeroize_state8x(&mut ts0[z]);
+        zeroize_state8x(&mut ts1[z]);
+        z += 1;
+    }
+    zeroize_state8x(&mut t0);
+    zeroize_state8x(&mut t1);
+    (s0, s1)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
 #[inline]
 unsafe fn encrypt_state_8x_gfni(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     t: State8x,
     s: State8x,
 ) -> State8x {
@@ -570,13 +766,34 @@ unsafe fn encrypt_state_8x_gfni(
 /// and `avx512vbmi2`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
 pub unsafe fn encrypt_8x_avx512_gfni(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tweaks: &[[u8; 32]; 8],
     pts: &[[u8; 32]; 8],
 ) -> [[u8; 32]; 8] {
     let mut t = transpose_8x_load(tweaks);
     let mut s = transpose_8x_load(pts);
     s = encrypt_state_8x_gfni(rks, t, s);
+    let out = transpose_8x_store(s);
+    zeroize_state8x(&mut t);
+    zeroize_state8x(&mut s);
+    out
+}
+
+/// Decrypt 8 independent 32-byte blocks in parallel using AVX-512 + GFNI + VBMI2.
+///
+/// # Safety
+/// Caller must guarantee the CPU supports `avx512f`, `avx512bw`, `avx512vl`, `gfni`,
+/// and `avx512vbmi2`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+pub unsafe fn decrypt_8x_avx512_gfni(
+    rks: &RoundKeys,
+    tweaks: &[[u8; 32]; 8],
+    cts: &[[u8; 32]; 8],
+) -> [[u8; 32]; 8] {
+    let c = load_gfni_consts();
+    let mut t = transpose_8x_load(tweaks);
+    let mut s = transpose_8x_load(cts);
+    s = decrypt_state_8x_gfni_with_consts(rks, t, s, &c);
     let out = transpose_8x_store(s);
     zeroize_state8x(&mut t);
     zeroize_state8x(&mut s);
@@ -591,7 +808,7 @@ pub unsafe fn encrypt_8x_avx512_gfni(
 /// and `avx512vbmi2`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
 pub unsafe fn encrypt_16x_avx512_gfni(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tweaks: &[[u8; 32]; 16],
     pts: &[[u8; 32]; 16],
 ) -> [[u8; 32]; 16] {
@@ -624,8 +841,8 @@ pub unsafe fn encrypt_16x_avx512_gfni(
     let c = load_gfni_consts();
     (s0, s1) = encrypt_state_16x_gfni_with_consts(rks, t0, s0, t1, s1, &c);
 
-    let z0 = unpack_8x_to_zmms(s0);
-    let z1 = unpack_8x_to_zmms(s1);
+    let mut z0 = unpack_8x_to_zmms(s0);
+    let mut z1 = unpack_8x_to_zmms(s1);
     let mut out = [[0u8; 32]; 16];
     let dst = out.as_mut_ptr() as *mut __m512i;
     _mm512_storeu_si512(dst, z0[0]);
@@ -641,6 +858,71 @@ pub unsafe fn encrypt_16x_avx512_gfni(
     zeroize_state8x(&mut t1);
     zeroize_state8x(&mut s0);
     zeroize_state8x(&mut s1);
+    zeroize_zmm4(&mut z0);
+    zeroize_zmm4(&mut z1);
+    out
+}
+
+/// Decrypt 16 independent 32-byte blocks in parallel using 2-way interleaved
+/// AVX-512 + GFNI + VBMI2 pipelines.
+///
+/// # Safety
+/// Caller must guarantee the CPU supports `avx512f`, `avx512bw`, `avx512vl`, `gfni`,
+/// and `avx512vbmi2`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+pub unsafe fn decrypt_16x_avx512_gfni(
+    rks: &RoundKeys,
+    tweaks: &[[u8; 32]; 16],
+    cts: &[[u8; 32]; 16],
+) -> [[u8; 32]; 16] {
+    let tw_ptr = tweaks.as_ptr() as *const __m512i;
+    let ct_ptr = cts.as_ptr() as *const __m512i;
+    let mut t0 = pack_zmms_to_8x([
+        _mm512_loadu_si512(tw_ptr),
+        _mm512_loadu_si512(tw_ptr.add(1)),
+        _mm512_loadu_si512(tw_ptr.add(2)),
+        _mm512_loadu_si512(tw_ptr.add(3)),
+    ]);
+    let mut t1 = pack_zmms_to_8x([
+        _mm512_loadu_si512(tw_ptr.add(4)),
+        _mm512_loadu_si512(tw_ptr.add(5)),
+        _mm512_loadu_si512(tw_ptr.add(6)),
+        _mm512_loadu_si512(tw_ptr.add(7)),
+    ]);
+    let mut s0 = pack_zmms_to_8x([
+        _mm512_loadu_si512(ct_ptr),
+        _mm512_loadu_si512(ct_ptr.add(1)),
+        _mm512_loadu_si512(ct_ptr.add(2)),
+        _mm512_loadu_si512(ct_ptr.add(3)),
+    ]);
+    let mut s1 = pack_zmms_to_8x([
+        _mm512_loadu_si512(ct_ptr.add(4)),
+        _mm512_loadu_si512(ct_ptr.add(5)),
+        _mm512_loadu_si512(ct_ptr.add(6)),
+        _mm512_loadu_si512(ct_ptr.add(7)),
+    ]);
+    let c = load_gfni_consts();
+    (s0, s1) = decrypt_state_16x_gfni_with_consts(rks, t0, s0, t1, s1, &c);
+
+    let mut z0 = unpack_8x_to_zmms(s0);
+    let mut z1 = unpack_8x_to_zmms(s1);
+    let mut out = [[0u8; 32]; 16];
+    let dst = out.as_mut_ptr() as *mut __m512i;
+    _mm512_storeu_si512(dst, z0[0]);
+    _mm512_storeu_si512(dst.add(1), z0[1]);
+    _mm512_storeu_si512(dst.add(2), z0[2]);
+    _mm512_storeu_si512(dst.add(3), z0[3]);
+    _mm512_storeu_si512(dst.add(4), z1[0]);
+    _mm512_storeu_si512(dst.add(5), z1[1]);
+    _mm512_storeu_si512(dst.add(6), z1[2]);
+    _mm512_storeu_si512(dst.add(7), z1[3]);
+
+    zeroize_state8x(&mut t0);
+    zeroize_state8x(&mut t1);
+    zeroize_state8x(&mut s0);
+    zeroize_state8x(&mut s1);
+    zeroize_zmm4(&mut z0);
+    zeroize_zmm4(&mut z1);
     out
 }
 
@@ -652,7 +934,7 @@ pub unsafe fn encrypt_16x_avx512_gfni(
 /// and `avx512vbmi2`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
 pub unsafe fn tdm_compress_8x_avx512_gfni(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     lefts: &[[u8; 32]; 8],
     rights: &[[u8; 32]; 8],
 ) -> [[u8; 32]; 8] {
@@ -705,8 +987,9 @@ unsafe fn load_interleaved_8_pairs(p: *const __m512i) -> (State8x, State8x) {
 
 #[cfg(feature = "alloc")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline(never)]
 pub(crate) unsafe fn tdm_compress_interleaved_bulk_avx512_gfni(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     pairs_bytes: &[u8],
     out: &mut [[u8; 32]],
 ) -> usize {
@@ -716,12 +999,21 @@ pub(crate) unsafe fn tdm_compress_interleaved_bulk_avx512_gfni(
     let in_base = pairs_bytes.as_ptr();
     let out_base = out.as_mut_ptr() as *mut u8;
 
+    let mut t0 = [_mm512_setzero_si512(); 4];
+    let mut r0 = [_mm512_setzero_si512(); 4];
+    let mut t1 = [_mm512_setzero_si512(); 4];
+    let mut r1 = [_mm512_setzero_si512(); 4];
+    let mut s0 = [_mm512_setzero_si512(); 4];
+    let mut s1 = [_mm512_setzero_si512(); 4];
+    let mut z0 = [_mm512_setzero_si512(); 4];
+    let mut z1 = [_mm512_setzero_si512(); 4];
+
     while g + 2 <= max_groups {
-        let (t0, r0) = load_interleaved_8_pairs(in_base.add(g * 512) as *const __m512i);
-        let (t1, r1) = load_interleaved_8_pairs(in_base.add((g + 1) * 512) as *const __m512i);
-        let (s0, s1) = encrypt_state_16x_gfni_with_consts(rks, t0, r0, t1, r1, &c);
-        let z0 = unpack_8x_to_zmms(xor_state_8x(s0, r0));
-        let z1 = unpack_8x_to_zmms(xor_state_8x(s1, r1));
+        (t0, r0) = load_interleaved_8_pairs(in_base.add(g * 512) as *const __m512i);
+        (t1, r1) = load_interleaved_8_pairs(in_base.add((g + 1) * 512) as *const __m512i);
+        (s0, s1) = encrypt_state_16x_gfni_with_consts(rks, t0, r0, t1, r1, &c);
+        z0 = unpack_8x_to_zmms(xor_state_8x(s0, r0));
+        z1 = unpack_8x_to_zmms(xor_state_8x(s1, r1));
 
         let dst0 = out_base.add(g * 256) as *mut __m512i;
         _mm512_storeu_si512(dst0, z0[0]);
@@ -739,17 +1031,25 @@ pub(crate) unsafe fn tdm_compress_interleaved_bulk_avx512_gfni(
     }
 
     if g < max_groups {
-        let (t, r_in) = load_interleaved_8_pairs(in_base.add(g * 512) as *const __m512i);
-        let s = encrypt_state_8x_gfni_with_consts(rks, t, r_in, &c);
-        let z_out = unpack_8x_to_zmms(xor_state_8x(s, r_in));
+        (t0, r0) = load_interleaved_8_pairs(in_base.add(g * 512) as *const __m512i);
+        s0 = encrypt_state_8x_gfni_with_consts(rks, t0, r0, &c);
+        z0 = unpack_8x_to_zmms(xor_state_8x(s0, r0));
 
         let dst = out_base.add(g * 256) as *mut __m512i;
-        _mm512_storeu_si512(dst, z_out[0]);
-        _mm512_storeu_si512(dst.add(1), z_out[1]);
-        _mm512_storeu_si512(dst.add(2), z_out[2]);
-        _mm512_storeu_si512(dst.add(3), z_out[3]);
+        _mm512_storeu_si512(dst, z0[0]);
+        _mm512_storeu_si512(dst.add(1), z0[1]);
+        _mm512_storeu_si512(dst.add(2), z0[2]);
+        _mm512_storeu_si512(dst.add(3), z0[3]);
     }
 
+    zeroize_state8x(&mut t0);
+    zeroize_state8x(&mut r0);
+    zeroize_state8x(&mut t1);
+    zeroize_state8x(&mut r1);
+    zeroize_state8x(&mut s0);
+    zeroize_state8x(&mut s1);
+    zeroize_zmm4(&mut z0);
+    zeroize_zmm4(&mut z1);
     max_groups * 8
 }
 
@@ -761,7 +1061,7 @@ pub(crate) unsafe fn tdm_compress_interleaved_bulk_avx512_gfni(
 /// and `avx512vbmi2`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
 pub unsafe fn ctr_keystream_8x_avx512_gfni(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     start_idx: u64,
 ) -> [[u8; 32]; 8] {
@@ -785,8 +1085,9 @@ pub unsafe fn ctr_keystream_8x_avx512_gfni(
 /// Caller must guarantee the CPU supports `avx512f`, `avx512bw`, `avx512vl`, `gfni`,
 /// and `avx512vbmi2`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline(never)]
 pub(crate) unsafe fn ctr_crypt_bulk_in_place_avx512_gfni(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     base_blk_idx: u64,
     buf: &mut [u8],
@@ -801,14 +1102,21 @@ pub(crate) unsafe fn ctr_crypt_bulk_in_place_avx512_gfni(
     let base_ptr = buf.as_mut_ptr();
     let mut g = 0usize;
 
+    let mut t0 = [_mm512_setzero_si512(); 4];
+    let mut t1 = [_mm512_setzero_si512(); 4];
+    let mut ks0 = [_mm512_setzero_si512(); 4];
+    let mut ks1 = [_mm512_setzero_si512(); 4];
+    let mut z0 = [_mm512_setzero_si512(); 4];
+    let mut z1 = [_mm512_setzero_si512(); 4];
+
     while g + 2 <= n_groups {
         let ctr0 = base_blk_idx.wrapping_add((g * 8) as u64);
         let ctr1 = ctr0.wrapping_add(8);
-        let t0 = xor_state_8x(tag_s8, pack_ctr_8x(ctr0));
-        let t1 = xor_state_8x(tag_s8, pack_ctr_8x(ctr1));
-        let (ks0, ks1) = encrypt_state_16x_gfni_with_consts(rks, t0, tag_s8, t1, tag_s8, &c);
-        let z0 = unpack_8x_to_zmms(ks0);
-        let z1 = unpack_8x_to_zmms(ks1);
+        t0 = xor_state_8x(tag_s8, pack_ctr_8x(ctr0));
+        t1 = xor_state_8x(tag_s8, pack_ctr_8x(ctr1));
+        (ks0, ks1) = encrypt_state_16x_gfni_with_consts(rks, t0, tag_s8, t1, tag_s8, &c);
+        z0 = unpack_8x_to_zmms(ks0);
+        z1 = unpack_8x_to_zmms(ks1);
 
         let p0 = base_ptr.add(g * 256) as *mut __m512i;
         _mm512_storeu_si512(p0, _mm512_xor_si512(_mm512_loadu_si512(p0), z0[0]));
@@ -828,15 +1136,15 @@ pub(crate) unsafe fn ctr_crypt_bulk_in_place_avx512_gfni(
     if g < n_groups {
         let ctr = base_blk_idx.wrapping_add((g * 8) as u64);
         let cnt_planes = pack_ctr_8x(ctr);
-        let t = xor_state_8x(tag_s8, cnt_planes);
-        let ks = encrypt_state_8x_gfni_with_consts(rks, t, tag_s8, &c);
-        let z = unpack_8x_to_zmms(ks);
+        t0 = xor_state_8x(tag_s8, cnt_planes);
+        ks0 = encrypt_state_8x_gfni_with_consts(rks, t0, tag_s8, &c);
+        z0 = unpack_8x_to_zmms(ks0);
 
         let p = base_ptr.add(g * 256) as *mut __m512i;
-        let d0 = _mm512_xor_si512(_mm512_loadu_si512(p), z[0]);
-        let d1 = _mm512_xor_si512(_mm512_loadu_si512(p.add(1)), z[1]);
-        let d2 = _mm512_xor_si512(_mm512_loadu_si512(p.add(2)), z[2]);
-        let d3 = _mm512_xor_si512(_mm512_loadu_si512(p.add(3)), z[3]);
+        let d0 = _mm512_xor_si512(_mm512_loadu_si512(p), z0[0]);
+        let d1 = _mm512_xor_si512(_mm512_loadu_si512(p.add(1)), z0[1]);
+        let d2 = _mm512_xor_si512(_mm512_loadu_si512(p.add(2)), z0[2]);
+        let d3 = _mm512_xor_si512(_mm512_loadu_si512(p.add(3)), z0[3]);
         _mm512_storeu_si512(p, d0);
         _mm512_storeu_si512(p.add(1), d1);
         _mm512_storeu_si512(p.add(2), d2);
@@ -844,6 +1152,12 @@ pub(crate) unsafe fn ctr_crypt_bulk_in_place_avx512_gfni(
     }
 
     zeroize_state8x(&mut tag_s8);
+    zeroize_state8x(&mut t0);
+    zeroize_state8x(&mut t1);
+    zeroize_state8x(&mut ks0);
+    zeroize_state8x(&mut ks1);
+    zeroize_zmm4(&mut z0);
+    zeroize_zmm4(&mut z1);
     n_groups * 8
 }
 
@@ -854,8 +1168,9 @@ pub(crate) unsafe fn ctr_crypt_bulk_in_place_avx512_gfni(
 /// and `avx512vbmi2`, and `src.len() >= dst.len()`.
 #[cfg(feature = "alloc")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx512vbmi2")]
+#[inline(never)]
 pub(crate) unsafe fn ctr_crypt_bulk_copy_avx512_gfni(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     base_blk_idx: u64,
     src: &[u8],
@@ -872,14 +1187,21 @@ pub(crate) unsafe fn ctr_crypt_bulk_copy_avx512_gfni(
     let dst_ptr = dst.as_mut_ptr();
     let mut g = 0usize;
 
+    let mut t0 = [_mm512_setzero_si512(); 4];
+    let mut t1 = [_mm512_setzero_si512(); 4];
+    let mut ks0 = [_mm512_setzero_si512(); 4];
+    let mut ks1 = [_mm512_setzero_si512(); 4];
+    let mut z0 = [_mm512_setzero_si512(); 4];
+    let mut z1 = [_mm512_setzero_si512(); 4];
+
     while g + 2 <= n_groups {
         let ctr0 = base_blk_idx.wrapping_add((g * 8) as u64);
         let ctr1 = ctr0.wrapping_add(8);
-        let t0 = xor_state_8x(tag_s8, pack_ctr_8x(ctr0));
-        let t1 = xor_state_8x(tag_s8, pack_ctr_8x(ctr1));
-        let (ks0, ks1) = encrypt_state_16x_gfni_with_consts(rks, t0, tag_s8, t1, tag_s8, &c);
-        let z0 = unpack_8x_to_zmms(ks0);
-        let z1 = unpack_8x_to_zmms(ks1);
+        t0 = xor_state_8x(tag_s8, pack_ctr_8x(ctr0));
+        t1 = xor_state_8x(tag_s8, pack_ctr_8x(ctr1));
+        (ks0, ks1) = encrypt_state_16x_gfni_with_consts(rks, t0, tag_s8, t1, tag_s8, &c);
+        z0 = unpack_8x_to_zmms(ks0);
+        z1 = unpack_8x_to_zmms(ks1);
 
         let sp0 = src_ptr.add(g * 256) as *const __m512i;
         let dp0 = dst_ptr.add(g * 256) as *mut __m512i;
@@ -901,16 +1223,16 @@ pub(crate) unsafe fn ctr_crypt_bulk_copy_avx512_gfni(
     if g < n_groups {
         let ctr = base_blk_idx.wrapping_add((g * 8) as u64);
         let cnt_planes = pack_ctr_8x(ctr);
-        let t = xor_state_8x(tag_s8, cnt_planes);
-        let ks = encrypt_state_8x_gfni_with_consts(rks, t, tag_s8, &c);
-        let z = unpack_8x_to_zmms(ks);
+        t0 = xor_state_8x(tag_s8, cnt_planes);
+        ks0 = encrypt_state_8x_gfni_with_consts(rks, t0, tag_s8, &c);
+        z0 = unpack_8x_to_zmms(ks0);
 
         let sp = src_ptr.add(g * 256) as *const __m512i;
         let dp = dst_ptr.add(g * 256) as *mut __m512i;
-        let d0 = _mm512_xor_si512(_mm512_loadu_si512(sp), z[0]);
-        let d1 = _mm512_xor_si512(_mm512_loadu_si512(sp.add(1)), z[1]);
-        let d2 = _mm512_xor_si512(_mm512_loadu_si512(sp.add(2)), z[2]);
-        let d3 = _mm512_xor_si512(_mm512_loadu_si512(sp.add(3)), z[3]);
+        let d0 = _mm512_xor_si512(_mm512_loadu_si512(sp), z0[0]);
+        let d1 = _mm512_xor_si512(_mm512_loadu_si512(sp.add(1)), z0[1]);
+        let d2 = _mm512_xor_si512(_mm512_loadu_si512(sp.add(2)), z0[2]);
+        let d3 = _mm512_xor_si512(_mm512_loadu_si512(sp.add(3)), z0[3]);
         _mm512_storeu_si512(dp, d0);
         _mm512_storeu_si512(dp.add(1), d1);
         _mm512_storeu_si512(dp.add(2), d2);
@@ -918,6 +1240,12 @@ pub(crate) unsafe fn ctr_crypt_bulk_copy_avx512_gfni(
     }
 
     zeroize_state8x(&mut tag_s8);
+    zeroize_state8x(&mut t0);
+    zeroize_state8x(&mut t1);
+    zeroize_state8x(&mut ks0);
+    zeroize_state8x(&mut ks1);
+    zeroize_zmm4(&mut z0);
+    zeroize_zmm4(&mut z1);
     n_groups * 8
 }
 

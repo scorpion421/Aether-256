@@ -1,8 +1,9 @@
-//! Portable constant-time u64 bitslice reference kernel for Aether-256 v0.5.
+//! Portable constant-time u64 bitslice reference kernel for Aether-256 v1.0.0.
 
 use crate::state::{
-    bytes_to_state, state_to_bytes, xor_state, zeroize_state, zeroize_states, State,
-    DEFAULT_ROUNDS, INJ_MASK, LANE_MASKS, ROUND_CONSTANTS,
+    bytes_to_state, state_to_bytes, xor_state, zeroize_state, zeroize_states, RoundKeys, State,
+    DATA_ROUND_CONSTANTS, DEFAULT_ROUNDS, INJ_MASK, KEY_SCHEDULE_WORDS, LANE_MASKS,
+    ROUND_CONSTANTS, TWEAK_WHITEN_CONSTANTS,
 };
 
 /// Apply involutory S-box `S_nb2` (6 AND, depth 2) across all 64 packed nibbles.
@@ -133,6 +134,13 @@ pub const fn mul_alpha(s: State) -> State {
     [r2, r1, r0 ^ r3, r3]
 }
 
+/// Divide all 64 nibbles by alpha (multiply by alpha^-1 = alpha^14) in GF(2)[alpha]/(alpha^4 + alpha + 1).
+#[inline(always)]
+pub const fn div_alpha(s: State) -> State {
+    let [r3, r2, r1, r0] = s;
+    [r0, r3, r2, r1 ^ r0]
+}
+
 #[inline(always)]
 const fn swap16(w: u64) -> u64 {
     ((w & 0x0000_FFFF_0000_FFFF) << 16) | ((w >> 16) & 0x0000_FFFF_0000_FFFF)
@@ -157,9 +165,10 @@ pub const fn mix_x(s: State) -> State {
     ]
 }
 
-/// Expand a 256-bit key into 37 direct bijective round keys `RK[0..36]`.
-pub fn expand_key(key: &[u8; 32]) -> [State; DEFAULT_ROUNDS + 1] {
-    let mut rks = [[0u64; 4]; DEFAULT_ROUNDS + 1];
+/// Expand a 256-bit key into 39 256-bit states (`rks[0..=36]` effective data round keys
+/// pre-XORed with `DATA_ROUND_CONSTANTS`, plus `rks[37..=38]` dedicated tweak-whitening keys).
+pub fn expand_key(key: &[u8; 32]) -> RoundKeys {
+    let mut rks = [[0u64; 4]; KEY_SCHEDULE_WORDS];
     let mut s = bytes_to_state(key);
 
     let mut w = 0usize;
@@ -167,19 +176,53 @@ pub fn expand_key(key: &[u8; 32]) -> [State; DEFAULT_ROUNDS + 1] {
         s = xor_state(mix_x(shift_r(sub_nibbles(s), w + 1)), ROUND_CONSTANTS[w]);
         w += 1;
     }
-    rks[0] = s;
+    let mut ks_base = s;
 
+    // Dedicated tweak-whitening subkey branch (ShiftY -> ShiftZ, independent of data rounds)
+    let mut rk_tw0 = xor_state(
+        mix_x(shift_y(sub_nibbles(ks_base))),
+        TWEAK_WHITEN_CONSTANTS[0],
+    );
+    let mut rk_tw1 = xor_state(
+        mix_x(shift_z(sub_nibbles(rk_tw0))),
+        TWEAK_WHITEN_CONSTANTS[1],
+    );
+    rks[DEFAULT_ROUNDS + 1] = rk_tw0;
+    rks[DEFAULT_ROUNDS + 2] = rk_tw1;
+
+    // Effective data round keys: KS[r] XOR DATA_ROUND_CONSTANTS[r]
+    rks[0] = xor_state(ks_base, DATA_ROUND_CONSTANTS[0]);
+    let mut cur = ks_base;
     let mut r = 1usize;
     while r <= DEFAULT_ROUNDS {
-        s = xor_state(
-            mix_x(shift_r(sub_nibbles(s), r)),
+        cur = xor_state(
+            mix_x(shift_r(sub_nibbles(cur), r)),
             ROUND_CONSTANTS[3 + r],
         );
-        rks[r] = s;
+        rks[r] = xor_state(cur, DATA_ROUND_CONSTANTS[r]);
         r += 1;
     }
+
     zeroize_state(&mut s);
+    zeroize_state(&mut ks_base);
+    zeroize_state(&mut cur);
+    zeroize_state(&mut rk_tw0);
+    zeroize_state(&mut rk_tw1);
     rks
+}
+
+/// Apply 2-round keyed nonlinear tweak whitening before Round 0.
+#[inline(always)]
+pub fn tweak_whiten(t_in: State, rk_tw0: State, rk_tw1: State) -> State {
+    let t = mix_x(shift_y(sub_nibbles(xor_state(t_in, rk_tw0))));
+    mix_x(shift_z(sub_nibbles(xor_state(t, rk_tw1))))
+}
+
+/// Invert 2-round keyed nonlinear tweak whitening (used for white-box cryptanalysis and self-tests).
+#[inline]
+pub fn inv_tweak_whiten(t0: State, rk_tw0: State, rk_tw1: State) -> State {
+    let t = xor_state(sub_nibbles(inv_shift_z(mix_x(t0))), rk_tw1);
+    xor_state(sub_nibbles(inv_shift_y(mix_x(t))), rk_tw0)
 }
 
 /// Invert one bijective key-schedule round (supports on-the-fly backward decryption).
@@ -254,42 +297,33 @@ const fn tweak_mul(s: State) -> State {
 }
 
 #[inline(always)]
-const fn mul_alpha_pow(mut s: State, exp: usize) -> State {
-    let mut i = 0usize;
-    while i < exp {
-        s = mul_alpha(s);
-        i += 1;
-    }
-    s
-}
-
-#[inline(always)]
 const fn inv_tweak_mul(s: State) -> State {
-    let m10 = mul_alpha_pow(s, 10);
-    let m12 = mul_alpha(mul_alpha(m10));
-    let m13 = mul_alpha(m12);
-    let m14 = mul_alpha(m13);
+    let d1 = div_alpha(s);
+    let d2 = div_alpha(d1);
+    let d3 = div_alpha(d2);
+    let d5 = div_alpha(div_alpha(d3));
     [
-        (m14[0] & LANE_MASKS[0])
-            | (m13[0] & LANE_MASKS[1])
-            | (m12[0] & LANE_MASKS[2])
-            | (m10[0] & LANE_MASKS[3]),
-        (m14[1] & LANE_MASKS[0])
-            | (m13[1] & LANE_MASKS[1])
-            | (m12[1] & LANE_MASKS[2])
-            | (m10[1] & LANE_MASKS[3]),
-        (m14[2] & LANE_MASKS[0])
-            | (m13[2] & LANE_MASKS[1])
-            | (m12[2] & LANE_MASKS[2])
-            | (m10[2] & LANE_MASKS[3]),
-        (m14[3] & LANE_MASKS[0])
-            | (m13[3] & LANE_MASKS[1])
-            | (m12[3] & LANE_MASKS[2])
-            | (m10[3] & LANE_MASKS[3]),
+        (d1[0] & LANE_MASKS[0])
+            | (d2[0] & LANE_MASKS[1])
+            | (d3[0] & LANE_MASKS[2])
+            | (d5[0] & LANE_MASKS[3]),
+        (d1[1] & LANE_MASKS[0])
+            | (d2[1] & LANE_MASKS[1])
+            | (d3[1] & LANE_MASKS[2])
+            | (d5[1] & LANE_MASKS[3]),
+        (d1[2] & LANE_MASKS[0])
+            | (d2[2] & LANE_MASKS[1])
+            | (d3[2] & LANE_MASKS[2])
+            | (d5[2] & LANE_MASKS[3]),
+        (d1[3] & LANE_MASKS[0])
+            | (d2[3] & LANE_MASKS[1])
+            | (d3[3] & LANE_MASKS[2])
+            | (d5[3] & LANE_MASKS[3]),
     ]
 }
 
-/// Advance 256-bit tweak state by one v0.5 round (`out[0] ^= out[60]`).
+/// Advance 256-bit tweak state by one v1.0.0 round using primitive cross-plane tap `mat=(1,3,8,5)`
+/// at nibble 60 (exact maximal period `2^256 - 1` over GF(2), non-GF(16)-linear).
 #[inline(always)]
 pub const fn tweak_step(t: State) -> State {
     let p = [
@@ -299,22 +333,30 @@ pub const fn tweak_step(t: State) -> State {
         permute_word(t[3]),
     ];
     let m = tweak_mul(p);
+    let b0 = (m[0] >> 60) & 1;
+    let b1 = (m[1] >> 60) & 1;
+    let b2 = (m[2] >> 60) & 1;
+    let b3 = (m[3] >> 60) & 1;
     [
-        m[0] ^ ((m[0] >> 60) & 1),
-        m[1] ^ ((m[1] >> 60) & 1),
-        m[2] ^ ((m[2] >> 60) & 1),
-        m[3] ^ ((m[3] >> 60) & 1),
+        m[0] ^ b0,
+        m[1] ^ b0 ^ b1,
+        m[2] ^ b3,
+        m[3] ^ b0 ^ b2,
     ]
 }
 
-/// Invert one round of `tweak_step` (v0.5 `tap=(0, 60)`).
+/// Invert one round of `tweak_step` (v1.0.0 self-inverse cross-plane tap + 5-XOR `div_alpha`).
 #[inline(always)]
 pub const fn inv_tweak_step(t: State) -> State {
+    let b0 = (t[0] >> 60) & 1;
+    let b1 = (t[1] >> 60) & 1;
+    let b2 = (t[2] >> 60) & 1;
+    let b3 = (t[3] >> 60) & 1;
     let untap = [
-        t[0] ^ ((t[0] >> 60) & 1),
-        t[1] ^ ((t[1] >> 60) & 1),
-        t[2] ^ ((t[2] >> 60) & 1),
-        t[3] ^ ((t[3] >> 60) & 1),
+        t[0] ^ b0,
+        t[1] ^ b0 ^ b1,
+        t[2] ^ b3,
+        t[3] ^ b0 ^ b2,
     ];
     let u = inv_tweak_mul(untap);
     [
@@ -338,7 +380,8 @@ pub const fn mask_inj(s: State) -> State {
 
 /// Encrypt one bitslice state on the fly using pre-expanded round keys and initial tweak state.
 #[inline]
-pub fn encrypt_state_with_rks(rks: &[State; DEFAULT_ROUNDS + 1], mut t: State, mut s: State) -> State {
+pub fn encrypt_state_with_rks(rks: &RoundKeys, t_in: State, mut s: State) -> State {
+    let mut t = tweak_whiten(t_in, rks[DEFAULT_ROUNDS + 1], rks[DEFAULT_ROUNDS + 2]);
     let mut pair = 0usize;
     while pair < 17 {
         let r_even = pair * 2;
@@ -364,13 +407,15 @@ pub fn encrypt_state_with_rks(rks: &[State; DEFAULT_ROUNDS + 1], mut t: State, m
     s = shift_z(sub_nibbles(s));
     t = tweak_step(t);
 
-    xor_state(s, xor_state(rks[DEFAULT_ROUNDS], mask_inj(t)))
+    let out = xor_state(s, xor_state(rks[DEFAULT_ROUNDS], mask_inj(t)));
+    zeroize_state(&mut t);
+    out
 }
 
 /// Encrypt one 32-byte block with pre-expanded round keys.
 #[inline]
 pub fn encrypt_block_with_rks(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tweak: &[u8; 32],
     pt: &[u8; 32],
 ) -> [u8; 32] {
@@ -382,12 +427,16 @@ pub fn encrypt_block_with_rks(
 
 /// Decrypt one 32-byte block with pre-expanded round keys.
 pub fn decrypt_block_with_rks(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tweak: &[u8; 32],
     ct: &[u8; 32],
 ) -> [u8; 32] {
     let mut ts = [[0u64; 4]; DEFAULT_ROUNDS + 1];
-    let mut t = bytes_to_state(tweak);
+    let mut t = tweak_whiten(
+        bytes_to_state(tweak),
+        rks[DEFAULT_ROUNDS + 1],
+        rks[DEFAULT_ROUNDS + 2],
+    );
     ts[0] = t;
     let mut i = 0usize;
     while i < DEFAULT_ROUNDS {
@@ -436,7 +485,7 @@ pub fn decrypt_block(key: &[u8; 32], tweak: &[u8; 32], ct: &[u8; 32]) -> [u8; 32
 /// Tweakable Davies-Meyer compression: `E_K^L(R) XOR R`.
 #[inline]
 pub fn tdm_compress_1x(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     left: &[u8; 32],
     right: &[u8; 32],
 ) -> [u8; 32] {

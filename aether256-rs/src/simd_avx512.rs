@@ -1,4 +1,4 @@
-//! Horizontal 8x AVX-512 bitslice kernel for Aether-256 v0.5 (processes 8 independent 256-bit blocks,
+//! Horizontal 8x AVX-512 bitslice kernel for Aether-256 v1.0.0 (processes 8 independent 256-bit blocks,
 //! using a 13-instruction `vpternlogq` S-box over 512 parallel S-boxes).
 
 #![allow(clippy::too_many_arguments)]
@@ -8,7 +8,7 @@ use core::arch::x86_64::*;
 use core::ptr::write_volatile;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use crate::state::{pack_plane16, unpack_plane16, State, DEFAULT_ROUNDS, INJ_MASK};
+use crate::state::{pack_plane16, unpack_plane16, RoundKeys, State, DEFAULT_ROUNDS, INJ_MASK};
 
 /// Four bit-planes, each holding 8 independent 64-bit block lanes `[b0..b7]`.
 pub type State8x = [__m512i; 4];
@@ -113,6 +113,26 @@ pub(crate) unsafe fn shift_y_8x(s: State8x) -> State8x {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
+unsafe fn inv_shift_y_word_8x(w: __m512i) -> __m512i {
+    let r1 = rot16_word_8x::<12, 4>(w);
+    let r2 = rot16_word_8x::<8, 8>(w);
+    let r3 = rot16_word_8x::<4, 12>(w);
+    blend4_u16_8x(w, r1, r2, r3)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+pub(crate) unsafe fn inv_shift_y_8x(s: State8x) -> State8x {
+    [
+        inv_shift_y_word_8x(s[0]),
+        inv_shift_y_word_8x(s[1]),
+        inv_shift_y_word_8x(s[2]),
+        inv_shift_y_word_8x(s[3]),
+    ]
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
 unsafe fn shift_z_word_8x(w: __m512i) -> __m512i {
     let m_l0 = _mm512_set1_epi64(0x0000_0000_0000_FFFFu64 as i64);
     let m_l1_a = _mm512_set1_epi64(0x0000_0000_EEEE_0000u64 as i64);
@@ -147,6 +167,45 @@ pub(crate) unsafe fn shift_z_8x(s: State8x) -> State8x {
         shift_z_word_8x(s[1]),
         shift_z_word_8x(s[2]),
         shift_z_word_8x(s[3]),
+    ]
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn inv_shift_z_word_8x(w: __m512i) -> __m512i {
+    let m_l0 = _mm512_set1_epi64(0x0000_0000_0000_FFFFu64 as i64);
+    let m_l1_a = _mm512_set1_epi64(0x0000_0000_8888_0000u64 as i64);
+    let m_l1_b = _mm512_set1_epi64(0x0000_0000_7777_0000u64 as i64);
+    let m_l2_a = _mm512_set1_epi64(0x0000_CCCC_0000_0000u64 as i64);
+    let m_l2_b = _mm512_set1_epi64(0x0000_3333_0000_0000u64 as i64);
+    let m_l3_a = _mm512_set1_epi64(0xEEEE_0000_0000_0000u64 as i64);
+    let m_l3_b = _mm512_set1_epi64(0x1111_0000_0000_0000u64 as i64);
+
+    let l0 = _mm512_and_si512(w, m_l0);
+    let l1 = _mm512_or_si512(
+        _mm512_and_si512(_mm512_slli_epi64(w, 3), m_l1_a),
+        _mm512_and_si512(_mm512_srli_epi64(w, 1), m_l1_b),
+    );
+    let l2 = _mm512_or_si512(
+        _mm512_and_si512(_mm512_slli_epi64(w, 2), m_l2_a),
+        _mm512_and_si512(_mm512_srli_epi64(w, 2), m_l2_b),
+    );
+    let l3 = _mm512_or_si512(
+        _mm512_and_si512(_mm512_slli_epi64(w, 1), m_l3_a),
+        _mm512_and_si512(_mm512_srli_epi64(w, 3), m_l3_b),
+    );
+    let l012 = _mm512_ternarylogic_epi64(l0, l1, l2, 0xFE);
+    _mm512_or_si512(l012, l3)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+pub(crate) unsafe fn inv_shift_z_8x(s: State8x) -> State8x {
+    [
+        inv_shift_z_word_8x(s[0]),
+        inv_shift_z_word_8x(s[1]),
+        inv_shift_z_word_8x(s[2]),
+        inv_shift_z_word_8x(s[3]),
     ]
 }
 
@@ -240,15 +299,31 @@ pub(crate) unsafe fn tweak_step_8x(t: State8x) -> State8x {
     let m5 = mul_alpha_8x(mul_alpha_8x(m3));
 
     let one = _mm512_set1_epi64(1);
-    let mut out = [_mm512_setzero_si512(); 4];
+    let mut mk = [_mm512_setzero_si512(); 4];
     let mut k = 0usize;
     while k < 4 {
-        let mk = blend4_u16_8x(m1[k], m2[k], m3[k], m5[k]);
-        let tap = _mm512_and_si512(_mm512_srli_epi64(mk, 60), one);
-        out[k] = _mm512_xor_si512(mk, tap);
+        mk[k] = blend4_u16_8x(m1[k], m2[k], m3[k], m5[k]);
         k += 1;
     }
-    out
+    let b0 = _mm512_and_si512(_mm512_srli_epi64(mk[0], 60), one);
+    let b1 = _mm512_and_si512(_mm512_srli_epi64(mk[1], 60), one);
+    let b2 = _mm512_and_si512(_mm512_srli_epi64(mk[2], 60), one);
+    let b3 = _mm512_and_si512(_mm512_srli_epi64(mk[3], 60), one);
+    [
+        _mm512_xor_si512(mk[0], b0),
+        _mm512_ternarylogic_epi64(mk[1], b0, b1, 0x96),
+        _mm512_xor_si512(mk[2], b3),
+        _mm512_ternarylogic_epi64(mk[3], b0, b2, 0x96),
+    ]
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn tweak_whiten_8x(t_in: State8x, rks: &RoundKeys) -> State8x {
+    let rk0 = broadcast_state_8x(rks[DEFAULT_ROUNDS + 1]);
+    let rk1 = broadcast_state_8x(rks[DEFAULT_ROUNDS + 2]);
+    let t = mix_x_8x(shift_y_8x(sub_nibbles_8x(xor_state_8x(t_in, rk0))));
+    mix_x_8x(shift_z_8x(sub_nibbles_8x(xor_state_8x(t, rk1))))
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
@@ -365,10 +440,11 @@ unsafe fn zeroize_state8x(s: &mut State8x) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
 unsafe fn encrypt_state_8x(
-    rks: &[State; DEFAULT_ROUNDS + 1],
-    mut t: State8x,
+    rks: &RoundKeys,
+    t_in: State8x,
     mut s: State8x,
 ) -> State8x {
+    let mut t = tweak_whiten_8x(t_in, rks);
     let inj_mask = _mm512_set1_epi64(INJ_MASK as i64);
     let mut pair = 0usize;
     while pair < 17 {
@@ -430,13 +506,92 @@ unsafe fn encrypt_state_8x(
     s
 }
 
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn decrypt_state_8x(
+    rks: &RoundKeys,
+    t_in: State8x,
+    mut s: State8x,
+) -> State8x {
+    let mut ts = [[_mm512_setzero_si512(); 4]; DEFAULT_ROUNDS + 1];
+    let mut t = tweak_whiten_8x(t_in, rks);
+    ts[0] = t;
+    let mut i = 0usize;
+    while i < DEFAULT_ROUNDS {
+        t = tweak_step_8x(t);
+        ts[i + 1] = t;
+        i += 1;
+    }
+
+    let inj_mask = _mm512_set1_epi64(INJ_MASK as i64);
+    let rk_last = broadcast_state_8x(rks[DEFAULT_ROUNDS]);
+    let mut p = 0usize;
+    while p < 4 {
+        let tk_inj = _mm512_and_si512(ts[DEFAULT_ROUNDS][p], inj_mask);
+        s[p] = _mm512_ternarylogic_epi64(s[p], rk_last[p], tk_inj, 0x96);
+        p += 1;
+    }
+
+    // Round 35 (odd, omits MixX)
+    s = sub_nibbles_8x(inv_shift_z_8x(s));
+    let rk35 = broadcast_state_8x(rks[35]);
+    let mut p = 0usize;
+    while p < 4 {
+        let tk_inj = _mm512_and_si512(ts[35][p], inj_mask);
+        s[p] = _mm512_ternarylogic_epi64(s[p], rk35[p], tk_inj, 0x96);
+        p += 1;
+    }
+
+    // Round 34 (even, with MixX)
+    s = sub_nibbles_8x(inv_shift_y_8x(mix_x_8x(s)));
+    let rk34 = broadcast_state_8x(rks[34]);
+    let mut p = 0usize;
+    while p < 4 {
+        let tk_inj = _mm512_and_si512(ts[34][p], inj_mask);
+        s[p] = _mm512_ternarylogic_epi64(s[p], rk34[p], tk_inj, 0x96);
+        p += 1;
+    }
+
+    let mut pair = 17usize;
+    while pair > 0 {
+        pair -= 1;
+        let r_odd = pair * 2 + 1;
+        s = sub_nibbles_8x(inv_shift_z_8x(mix_x_8x(s)));
+        let rk_odd = broadcast_state_8x(rks[r_odd]);
+        let mut p1 = 0usize;
+        while p1 < 4 {
+            let tk_inj = _mm512_and_si512(ts[r_odd][p1], inj_mask);
+            s[p1] = _mm512_ternarylogic_epi64(s[p1], rk_odd[p1], tk_inj, 0x96);
+            p1 += 1;
+        }
+
+        let r_even = pair * 2;
+        s = sub_nibbles_8x(inv_shift_y_8x(mix_x_8x(s)));
+        let rk_even = broadcast_state_8x(rks[r_even]);
+        let mut p2 = 0usize;
+        while p2 < 4 {
+            let tk_inj = _mm512_and_si512(ts[r_even][p2], inj_mask);
+            s[p2] = _mm512_ternarylogic_epi64(s[p2], rk_even[p2], tk_inj, 0x96);
+            p2 += 1;
+        }
+    }
+
+    let mut z = 0usize;
+    while z <= DEFAULT_ROUNDS {
+        zeroize_state8x(&mut ts[z]);
+        z += 1;
+    }
+    zeroize_state8x(&mut t);
+    s
+}
+
 /// Encrypt 8 independent 32-byte blocks in parallel using AVX-512.
 ///
 /// # Safety
 /// Caller must guarantee the CPU supports `avx512f`, `avx512bw`, and `avx512vl`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn encrypt_8x_avx512(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tweaks: &[[u8; 32]; 8],
     pts: &[[u8; 32]; 8],
 ) -> [[u8; 32]; 8] {
@@ -449,13 +604,32 @@ pub unsafe fn encrypt_8x_avx512(
     out
 }
 
+/// Decrypt 8 independent 32-byte blocks in parallel using AVX-512.
+///
+/// # Safety
+/// Caller must guarantee the CPU supports `avx512f`, `avx512bw`, and `avx512vl`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn decrypt_8x_avx512(
+    rks: &RoundKeys,
+    tweaks: &[[u8; 32]; 8],
+    cts: &[[u8; 32]; 8],
+) -> [[u8; 32]; 8] {
+    let mut t = transpose_8x_load(tweaks);
+    let mut s = transpose_8x_load(cts);
+    s = decrypt_state_8x(rks, t, s);
+    let out = transpose_8x_store(s);
+    zeroize_state8x(&mut t);
+    zeroize_state8x(&mut s);
+    out
+}
+
 /// Compute 8 parallel Tweakable Davies-Meyer compressions `E_K^{L_i}(R_i) XOR R_i`.
 ///
 /// # Safety
 /// Caller must guarantee the CPU supports `avx512f`, `avx512bw`, and `avx512vl`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn tdm_compress_8x_avx512(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     lefts: &[[u8; 32]; 8],
     rights: &[[u8; 32]; 8],
 ) -> [[u8; 32]; 8] {
@@ -478,7 +652,7 @@ pub unsafe fn tdm_compress_8x_avx512(
 /// Caller must guarantee the CPU supports `avx512f`, `avx512bw`, and `avx512vl`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn ctr_keystream_8x_avx512(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     start_idx: u64,
 ) -> [[u8; 32]; 8] {

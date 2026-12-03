@@ -1,4 +1,4 @@
-//! Horizontal 4x AVX2 bitslice kernel for Aether-256 v0.5 (processes 4 independent 256-bit blocks).
+//! Horizontal 4x AVX2 bitslice kernel for Aether-256 v1.0.0 (processes 4 independent 256-bit blocks).
 
 #![allow(clippy::too_many_arguments)]
 
@@ -8,7 +8,7 @@ use core::ptr::write_volatile;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use crate::state::{
-    pack_plane16, unpack_plane16, State, DEFAULT_ROUNDS, INJ_MASK, ROUND_CONSTANTS,
+    pack_plane16, unpack_plane16, RoundKeys, State, DEFAULT_ROUNDS, INJ_MASK, ROUND_CONSTANTS,
 };
 
 /// Four bit-planes, each holding 4 independent 64-bit block lanes `[b0, b1, b2, b3]`.
@@ -111,6 +111,28 @@ pub(crate) unsafe fn shift_y_4x(s: State4x) -> State4x {
 
 #[target_feature(enable = "avx2")]
 #[inline]
+unsafe fn inv_shift_y_word_4x(w: __m256i) -> __m256i {
+    let r1 = rot16_word_4x::<12, 4>(w);
+    let r2 = rot16_word_4x::<8, 8>(w);
+    let r3 = rot16_word_4x::<4, 12>(w);
+    let t = _mm256_blend_epi16(w, r1, 0x22);
+    let u = _mm256_blend_epi16(r2, r3, 0x88);
+    _mm256_blend_epi16(t, u, 0xCC)
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn inv_shift_y_4x(s: State4x) -> State4x {
+    [
+        inv_shift_y_word_4x(s[0]),
+        inv_shift_y_word_4x(s[1]),
+        inv_shift_y_word_4x(s[2]),
+        inv_shift_y_word_4x(s[3]),
+    ]
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
 unsafe fn shift_z_word_4x(w: __m256i) -> __m256i {
     let m_l0 = _mm256_set1_epi64x(0x0000_0000_0000_FFFFu64 as i64);
     let m_l1_a = _mm256_set1_epi64x(0x0000_0000_EEEE_0000u64 as i64);
@@ -144,6 +166,44 @@ pub(crate) unsafe fn shift_z_4x(s: State4x) -> State4x {
         shift_z_word_4x(s[1]),
         shift_z_word_4x(s[2]),
         shift_z_word_4x(s[3]),
+    ]
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn inv_shift_z_word_4x(w: __m256i) -> __m256i {
+    let m_l0 = _mm256_set1_epi64x(0x0000_0000_0000_FFFFu64 as i64);
+    let m_l1_a = _mm256_set1_epi64x(0x0000_0000_8888_0000u64 as i64);
+    let m_l1_b = _mm256_set1_epi64x(0x0000_0000_7777_0000u64 as i64);
+    let m_l2_a = _mm256_set1_epi64x(0x0000_CCCC_0000_0000u64 as i64);
+    let m_l2_b = _mm256_set1_epi64x(0x0000_3333_0000_0000u64 as i64);
+    let m_l3_a = _mm256_set1_epi64x(0xEEEE_0000_0000_0000u64 as i64);
+    let m_l3_b = _mm256_set1_epi64x(0x1111_0000_0000_0000u64 as i64);
+
+    let l0 = _mm256_and_si256(w, m_l0);
+    let l1 = _mm256_or_si256(
+        _mm256_and_si256(_mm256_slli_epi64(w, 3), m_l1_a),
+        _mm256_and_si256(_mm256_srli_epi64(w, 1), m_l1_b),
+    );
+    let l2 = _mm256_or_si256(
+        _mm256_and_si256(_mm256_slli_epi64(w, 2), m_l2_a),
+        _mm256_and_si256(_mm256_srli_epi64(w, 2), m_l2_b),
+    );
+    let l3 = _mm256_or_si256(
+        _mm256_and_si256(_mm256_slli_epi64(w, 1), m_l3_a),
+        _mm256_and_si256(_mm256_srli_epi64(w, 3), m_l3_b),
+    );
+    _mm256_or_si256(_mm256_or_si256(l0, l1), _mm256_or_si256(l2, l3))
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn inv_shift_z_4x(s: State4x) -> State4x {
+    [
+        inv_shift_z_word_4x(s[0]),
+        inv_shift_z_word_4x(s[1]),
+        inv_shift_z_word_4x(s[2]),
+        inv_shift_z_word_4x(s[3]),
     ]
 }
 
@@ -239,17 +299,33 @@ pub(crate) unsafe fn tweak_step_4x(t: State4x) -> State4x {
     let m5 = mul_alpha_4x(mul_alpha_4x(m3));
 
     let one = _mm256_set1_epi64x(1);
-    let mut out = [_mm256_setzero_si256(); 4];
+    let mut mk = [_mm256_setzero_si256(); 4];
     let mut k = 0usize;
     while k < 4 {
         let t01 = _mm256_blend_epi16(m1[k], m2[k], 0x22);
         let t23 = _mm256_blend_epi16(m3[k], m5[k], 0x88);
-        let mk = _mm256_blend_epi16(t01, t23, 0xCC);
-        let tap = _mm256_and_si256(_mm256_srli_epi64(mk, 60), one);
-        out[k] = _mm256_xor_si256(mk, tap);
+        mk[k] = _mm256_blend_epi16(t01, t23, 0xCC);
         k += 1;
     }
-    out
+    let b0 = _mm256_and_si256(_mm256_srli_epi64(mk[0], 60), one);
+    let b1 = _mm256_and_si256(_mm256_srli_epi64(mk[1], 60), one);
+    let b2 = _mm256_and_si256(_mm256_srli_epi64(mk[2], 60), one);
+    let b3 = _mm256_and_si256(_mm256_srli_epi64(mk[3], 60), one);
+    [
+        _mm256_xor_si256(mk[0], b0),
+        _mm256_xor_si256(mk[1], _mm256_xor_si256(b0, b1)),
+        _mm256_xor_si256(mk[2], b3),
+        _mm256_xor_si256(mk[3], _mm256_xor_si256(b0, b2)),
+    ]
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn tweak_whiten_4x(t_in: State4x, rks: &RoundKeys) -> State4x {
+    let rk0 = broadcast_state_4x(rks[DEFAULT_ROUNDS + 1]);
+    let rk1 = broadcast_state_4x(rks[DEFAULT_ROUNDS + 2]);
+    let t = mix_x_4x(shift_y_4x(sub_nibbles_4x(xor_state_4x(t_in, rk0))));
+    mix_x_4x(shift_z_4x(sub_nibbles_4x(xor_state_4x(t, rk1))))
 }
 
 #[target_feature(enable = "avx2")]
@@ -355,10 +431,11 @@ unsafe fn zeroize_state4x(s: &mut State4x) {
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn encrypt_state_4x(
-    rks: &[State; DEFAULT_ROUNDS + 1],
-    mut t: State4x,
+    rks: &RoundKeys,
+    t_in: State4x,
     mut s: State4x,
 ) -> State4x {
+    let mut t = tweak_whiten_4x(t_in, rks);
     let inj_mask = _mm256_set1_epi64x(INJ_MASK as i64);
     let mut pair = 0usize;
     while pair < 17 {
@@ -420,13 +497,92 @@ unsafe fn encrypt_state_4x(
     s
 }
 
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn decrypt_state_4x(
+    rks: &RoundKeys,
+    t_in: State4x,
+    mut s: State4x,
+) -> State4x {
+    let mut ts = [[_mm256_setzero_si256(); 4]; DEFAULT_ROUNDS + 1];
+    let mut t = tweak_whiten_4x(t_in, rks);
+    ts[0] = t;
+    let mut i = 0usize;
+    while i < DEFAULT_ROUNDS {
+        t = tweak_step_4x(t);
+        ts[i + 1] = t;
+        i += 1;
+    }
+
+    let inj_mask = _mm256_set1_epi64x(INJ_MASK as i64);
+    let rk_last = broadcast_state_4x(rks[DEFAULT_ROUNDS]);
+    let mut p = 0usize;
+    while p < 4 {
+        let tk_inj = _mm256_and_si256(ts[DEFAULT_ROUNDS][p], inj_mask);
+        s[p] = _mm256_xor_si256(s[p], _mm256_xor_si256(rk_last[p], tk_inj));
+        p += 1;
+    }
+
+    // Round 35 (odd, omits MixX)
+    s = sub_nibbles_4x(inv_shift_z_4x(s));
+    let rk35 = broadcast_state_4x(rks[35]);
+    let mut p = 0usize;
+    while p < 4 {
+        let tk_inj = _mm256_and_si256(ts[35][p], inj_mask);
+        s[p] = _mm256_xor_si256(s[p], _mm256_xor_si256(rk35[p], tk_inj));
+        p += 1;
+    }
+
+    // Round 34 (even, with MixX)
+    s = sub_nibbles_4x(inv_shift_y_4x(mix_x_4x(s)));
+    let rk34 = broadcast_state_4x(rks[34]);
+    let mut p = 0usize;
+    while p < 4 {
+        let tk_inj = _mm256_and_si256(ts[34][p], inj_mask);
+        s[p] = _mm256_xor_si256(s[p], _mm256_xor_si256(rk34[p], tk_inj));
+        p += 1;
+    }
+
+    let mut pair = 17usize;
+    while pair > 0 {
+        pair -= 1;
+        let r_odd = pair * 2 + 1;
+        s = sub_nibbles_4x(inv_shift_z_4x(mix_x_4x(s)));
+        let rk_odd = broadcast_state_4x(rks[r_odd]);
+        let mut p1 = 0usize;
+        while p1 < 4 {
+            let tk_inj = _mm256_and_si256(ts[r_odd][p1], inj_mask);
+            s[p1] = _mm256_xor_si256(s[p1], _mm256_xor_si256(rk_odd[p1], tk_inj));
+            p1 += 1;
+        }
+
+        let r_even = pair * 2;
+        s = sub_nibbles_4x(inv_shift_y_4x(mix_x_4x(s)));
+        let rk_even = broadcast_state_4x(rks[r_even]);
+        let mut p2 = 0usize;
+        while p2 < 4 {
+            let tk_inj = _mm256_and_si256(ts[r_even][p2], inj_mask);
+            s[p2] = _mm256_xor_si256(s[p2], _mm256_xor_si256(rk_even[p2], tk_inj));
+            p2 += 1;
+        }
+    }
+
+    let mut z = 0usize;
+    while z <= DEFAULT_ROUNDS {
+        zeroize_state4x(&mut ts[z]);
+        z += 1;
+    }
+    zeroize_state4x(&mut t);
+    s
+}
+
 /// Encrypt 4 independent 32-byte blocks in parallel using AVX2.
 ///
 /// # Safety
 /// Caller must guarantee the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 pub unsafe fn encrypt_4x_avx2(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tweaks: &[[u8; 32]; 4],
     pts: &[[u8; 32]; 4],
 ) -> [[u8; 32]; 4] {
@@ -439,13 +595,32 @@ pub unsafe fn encrypt_4x_avx2(
     out
 }
 
+/// Decrypt 4 independent 32-byte blocks in parallel using AVX2.
+///
+/// # Safety
+/// Caller must guarantee the CPU supports `avx2`.
+#[target_feature(enable = "avx2")]
+pub unsafe fn decrypt_4x_avx2(
+    rks: &RoundKeys,
+    tweaks: &[[u8; 32]; 4],
+    cts: &[[u8; 32]; 4],
+) -> [[u8; 32]; 4] {
+    let mut t = transpose_4x_load(tweaks);
+    let mut s = transpose_4x_load(cts);
+    s = decrypt_state_4x(rks, t, s);
+    let out = transpose_4x_store(s);
+    zeroize_state4x(&mut t);
+    zeroize_state4x(&mut s);
+    out
+}
+
 /// Compute 4 parallel Tweakable Davies-Meyer compressions `E_K^{L_i}(R_i) XOR R_i`.
 ///
 /// # Safety
 /// Caller must guarantee the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 pub unsafe fn tdm_compress_4x_avx2(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     lefts: &[[u8; 32]; 4],
     rights: &[[u8; 32]; 4],
 ) -> [[u8; 32]; 4] {
@@ -468,7 +643,7 @@ pub unsafe fn tdm_compress_4x_avx2(
 /// Caller must guarantee the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 pub unsafe fn ctr_keystream_4x_avx2(
-    rks: &[State; DEFAULT_ROUNDS + 1],
+    rks: &RoundKeys,
     tag_v: &[u8; 32],
     start_idx: u64,
 ) -> [[u8; 32]; 4] {

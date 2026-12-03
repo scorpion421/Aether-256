@@ -1,4 +1,4 @@
-"""Aether-256 v0.9.5: 8-Pillar Forensic Adversarial Assurance Suite.
+"""Aether-256 v1.0.0: 8-Pillar Forensic Adversarial Assurance Suite.
 
 Executes and scores (strict 5-state taxonomy: PASS, SKIP, WARN, FAIL, ERROR):
   Pillar 1a : Reduced-round empirical 1-nibble integral (R=1..8) and SAC curve (R=1..12)
@@ -356,11 +356,20 @@ DISASM_SYMBOL_POLICIES: dict[str, dict[str, int | bool]] = {
     "ct_eq": {"max_jcc": 3, "require_zero_stores": False},
     "zeroize_bytes": {"max_jcc": 10, "require_zero_stores": True},
     "encrypt_4x_avx2": {"max_jcc": 0, "require_zero_stores": False},
+    "decrypt_4x_avx2": {"max_jcc": 4, "require_zero_stores": False},
+    "ctr_keystream_4x_avx2": {"max_jcc": 0, "require_zero_stores": False},
     "encrypt_8x_avx512": {"max_jcc": 0, "require_zero_stores": False},
+    "decrypt_8x_avx512": {"max_jcc": 4, "require_zero_stores": False},
+    "ctr_keystream_8x_avx512": {"max_jcc": 2, "require_zero_stores": False},
     "encrypt_8x_avx512_gfni": {"max_jcc": 0, "require_zero_stores": False},
+    "decrypt_8x_avx512_gfni": {"max_jcc": 0, "require_zero_stores": False},
     "encrypt_16x_avx512_gfni": {"max_jcc": 0, "require_zero_stores": False},
+    "decrypt_16x_avx512_gfni": {"max_jcc": 0, "require_zero_stores": False},
     "encrypt_state_8x_gfni_with_consts": {"max_jcc": 2, "require_zero_stores": False},
+    "decrypt_state_8x_gfni_with_consts": {"max_jcc": 4, "require_zero_stores": False},
     "encrypt_state_16x_gfni_with_consts": {"max_jcc": 2, "require_zero_stores": False},
+    "decrypt_state_16x_gfni_with_consts": {"max_jcc": 4, "require_zero_stores": False},
+    "tdm_compress_interleaved_bulk_avx512_gfni": {"max_jcc": 16, "require_zero_stores": False},
 }
 
 
@@ -406,8 +415,8 @@ def audit_disassembly_text(asm_text: str, verbose: bool = True) -> dict:
 
     for tgt, policy in DISASM_SYMBOL_POLICIES.items():
         matched_labels = [lbl for lbl in funcs if tgt in lbl]
-        # Exclude exact substring collision: encrypt_8x_avx512 should not match encrypt_8x_avx512_gfni
-        if tgt == "encrypt_8x_avx512":
+        # Exclude exact substring collision: *_avx512 should not match *_avx512_gfni
+        if tgt.endswith("_avx512"):
             matched_labels = [lbl for lbl in matched_labels if "gfni" not in lbl]
         if not matched_labels:
             missing_count += 1
@@ -865,19 +874,20 @@ def self_test_decision_logic() -> None:
 
     # 2. Disassembly verifier: valid minimal synthetic assembly passes
     def make_asm(overrides: dict[str, str] | None = None, omit: set[str] | None = None) -> str:
-        bodies = {
-            "encrypt_block": "xor eax, eax\nret",
-            "decrypt_block_with_rks": "xor eax, eax\nret",
-            "expand_key": "xor eax, eax\nret",
-            "ct_eq": "xor eax, eax\ncmp rcx, rdx\njne .L1\nret",
-            "zeroize_bytes": "xor eax, eax\nmov qword ptr [rcx], rax\nmov byte ptr [rcx], al\nadd rcx, 8\nret",
-            "encrypt_4x_avx2": "vpxor ymm0, ymm0, ymm0\nret",
-            "encrypt_8x_avx512": "vpxorq zmm0, zmm0, zmm0\nret",
-            "encrypt_8x_avx512_gfni": "vgf2p8affineqb zmm0, zmm1, zmm2, 0\nret",
-            "encrypt_16x_avx512_gfni": "vgf2p8affineqb zmm0, zmm1, zmm2, 0\nret",
-            "encrypt_state_8x_gfni_with_consts": "vgf2p8affineqb zmm0, zmm1, zmm2, 0\njne .L0\nret",
-            "encrypt_state_16x_gfni_with_consts": "vgf2p8affineqb zmm0, zmm1, zmm2, 0\njne .L0\nret",
-        }
+        bodies: dict[str, str] = {}
+        for sym in DISASM_SYMBOL_POLICIES:
+            if sym == "zeroize_bytes":
+                bodies[sym] = "xor eax, eax\nmov qword ptr [rcx], rax\nmov byte ptr [rcx], al\nadd rcx, 8\nret"
+            elif sym == "ct_eq":
+                bodies[sym] = "xor eax, eax\ncmp rcx, rdx\njne .L1\nret"
+            elif "gfni" in sym:
+                bodies[sym] = "vgf2p8affineqb zmm0, zmm1, zmm2, 0\nret"
+            elif "avx512" in sym:
+                bodies[sym] = "vpxorq zmm0, zmm0, zmm0\nret"
+            elif "avx2" in sym:
+                bodies[sym] = "vpxor ymm0, ymm0, ymm0\nret"
+            else:
+                bodies[sym] = "xor eax, eax\nret"
         if overrides:
             bodies.update(overrides)
         out_lines = []
@@ -890,7 +900,7 @@ def self_test_decision_logic() -> None:
         return "\n".join(out_lines)
 
     good = audit_disassembly_text(make_asm(), verbose=False)
-    assert good["status"] == "PASS" and good["verified_symbols"] == 11 and good["missing_symbols"] == 0
+    assert good["status"] == "PASS" and good["verified_symbols"] == len(DISASM_SYMBOL_POLICIES) and good["missing_symbols"] == 0
 
     # Missing symbol MUST fail (never silently PASS)
     miss = audit_disassembly_text(make_asm(omit={"encrypt_block"}), verbose=False)
@@ -925,7 +935,7 @@ def self_test_decision_logic() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Aether-256 v0.9.5 Forensic Adversarial Assurance Suite")
+    parser = argparse.ArgumentParser(description="Aether-256 v1.0.0 Forensic Adversarial Assurance Suite")
     parser.add_argument(
         "--report",
         type=Path,
@@ -954,9 +964,9 @@ def main() -> None:
         return
 
     t_start = time.time()
-    report: dict = {"version": "0.9.5", "pillars": {}}
+    report: dict = {"version": "1.0.0", "pillars": {}}
     print("===========================================================================")
-    print("  Aether-256 v0.9.5: 8-Pillar Forensic Adversarial Assurance Suite")
+    print("  Aether-256 v1.0.0: 8-Pillar Forensic Adversarial Assurance Suite")
     print("===========================================================================")
 
     # Pillar 1a (Python reduced-round)

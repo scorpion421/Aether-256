@@ -1,4 +1,4 @@
-//! Zen 4 throughput benchmarks and canonical pre-allocated dudect Welch's t-test audit for Aether-256 v0.5.
+//! Zen 4 throughput benchmarks and canonical pre-allocated dudect Welch's t-test audit for Aether-256 v1.0.0.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -6,7 +6,7 @@ use std::time::Instant;
 use aether256::parallel::{active_threads, set_max_threads};
 use aether256::scalar;
 use aether256::siv::{ctr_crypt_in_place, resolve_backend, AetherSiv256, Backend};
-use aether256::state::State;
+use aether256::state::RoundKeys;
 use aether256::wide::AetherWide256;
 
 #[cfg(target_arch = "x86_64")]
@@ -148,28 +148,28 @@ fn print_dudect_row(name: &str, c0: &[u64], c1: &[u64]) {
 
 #[derive(Clone)]
 struct Enc1xCase {
-    rks: [State; 37],
+    rks: RoundKeys,
     twk: [u8; 32],
     pt: [u8; 32],
 }
 
 #[derive(Clone)]
 struct Enc4xCase {
-    rks: [State; 37],
+    rks: RoundKeys,
     twk: [[u8; 32]; 4],
     pt: [[u8; 32]; 4],
 }
 
 #[derive(Clone)]
 struct Enc8xCase {
-    rks: [State; 37],
+    rks: RoundKeys,
     twk: [[u8; 32]; 8],
     pt: [[u8; 32]; 8],
 }
 
 #[derive(Clone)]
 struct Enc16xCase {
-    rks: [State; 37],
+    rks: RoundKeys,
     twk: [[u8; 32]; 16],
     pt: [[u8; 32]; 16],
 }
@@ -536,7 +536,7 @@ fn bench_throughput(tsc_ghz: f64) {
     let key = [0x11u8; 32];
     let tweak = [0x22u8; 32];
     let pt = [0x33u8; 32];
-    let rks: [State; 37] = scalar::expand_key(&key);
+    let rks: RoundKeys = scalar::expand_key(&key);
 
     // 1. expand_key latency
     let iters_ks = 200_000usize;
@@ -566,6 +566,41 @@ fn bench_throughput(tsc_ghz: f64) {
     let mb_blk = (iters_blk * 32) as f64 / (1024.0 * 1024.0) / sec_blk;
     let cpb_blk = (c1.wrapping_sub(c0) as f64) / ((iters_blk * 32) as f64);
     println!("  encrypt_block (Scalar)  : {mb_blk:7.2} MiB/s ({cpb_blk:6.2} ref cyc/B)");
+
+    // 2b. SIMD constant-time batch decryption (8x / 16x AVX-512+GFNI)
+    #[cfg(target_arch = "x86_64")]
+    if resolve_backend(Backend::Avx512Gfni).is_avx512_gfni() {
+        let iters_dec = 100_000usize;
+        let tw8 = [tweak; 8];
+        let mut ct8 = [pt; 8];
+        let t0 = Instant::now();
+        let c0 = unsafe { rdtsc_begin() };
+        for _ in 0..iters_dec {
+            ct8 = unsafe {
+                simd_avx512_gfni::decrypt_8x_avx512_gfni(&rks, &tw8, black_box(&ct8))
+            };
+        }
+        let c1 = unsafe { rdtsc_end() };
+        black_box(ct8);
+        let mb8 = (iters_dec * 8 * 32) as f64 / (1024.0 * 1024.0) / t0.elapsed().as_secs_f64();
+        let cpb8 = (c1.wrapping_sub(c0) as f64) / ((iters_dec * 8 * 32) as f64);
+        println!("  decrypt_8x (GFNI)       : {mb8:7.2} MiB/s ({cpb8:6.2} ref cyc/B)");
+
+        let tw16 = [tweak; 16];
+        let mut ct16 = [pt; 16];
+        let t0 = Instant::now();
+        let c0 = unsafe { rdtsc_begin() };
+        for _ in 0..(iters_dec / 2) {
+            ct16 = unsafe {
+                simd_avx512_gfni::decrypt_16x_avx512_gfni(&rks, &tw16, black_box(&ct16))
+            };
+        }
+        let c1 = unsafe { rdtsc_end() };
+        black_box(ct16);
+        let mb16 = ((iters_dec / 2) * 16 * 32) as f64 / (1024.0 * 1024.0) / t0.elapsed().as_secs_f64();
+        let cpb16 = (c1.wrapping_sub(c0) as f64) / (((iters_dec / 2) * 16 * 32) as f64);
+        println!("  decrypt_16x (GFNI 16x)  : {mb16:7.2} MiB/s ({cpb16:6.2} ref cyc/B)");
+    }
 
     // 3. 64 KiB Parallel CTR throughput (Scalar vs AVX2 vs AVX-512)
     let mut buf = vec![0x5Au8; 64 * 1024];
@@ -901,7 +936,7 @@ fn main() {
     let active = resolve_backend(Backend::Auto);
     set_max_threads(0);
     let hw_threads = active_threads();
-    println!("=== Aether-256 v0.9.5 Rust/SIMD Benchmarks & Canonical Pre-Allocated dudect Audit ===");
+    println!("=== Aether-256 v1.0.0 Rust/SIMD Benchmarks & Canonical Pre-Allocated dudect Audit ===");
     println!(
         "Target arch: {} | Active Auto backend: {} | Auto CPU threads: {}",
         std::env::consts::ARCH,

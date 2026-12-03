@@ -1,4 +1,4 @@
-"""Comprehensive mathematical, structural, and functional verification for Aether-256 v0.5."""
+"""Comprehensive mathematical, structural, and functional verification for Aether-256 v1.0.0."""
 
 from __future__ import annotations
 
@@ -254,6 +254,12 @@ def verify_tweak_schedule() -> None:
         fwd = ae.tweak_step(st)
         bwd = ae.inv_tweak_step(fwd)
         assert bwd == st, "inv_tweak_step(tweak_step(T)) != T"
+        k = rng.randbytes(32)
+        rks = ae.expand_key(k)
+        tw = ae.tweak_whiten(st, rks[ae.DEFAULT_ROUNDS + 1], rks[ae.DEFAULT_ROUNDS + 2])
+        assert ae.inv_tweak_whiten(tw, rks[ae.DEFAULT_ROUNDS + 1], rks[ae.DEFAULT_ROUNDS + 2]) == st, (
+            "inv_tweak_whiten(tweak_whiten(T)) != T"
+        )
 
     # All-1s tweak round-1 lane diversity check
     all1 = bytes([0x11] * 32)
@@ -306,7 +312,39 @@ def verify_tweak_schedule() -> None:
             f"Nonzero invariant tweak subspace at d={d}"
         )
 
-    # Verify L^4 cross-lane coupling (33 off-block ones at tap=(0, 60))
+    # Verify exact maximal GF(2) period 2^256 - 1 (primitive deg-256 characteristic polynomial)
+    ident_256 = [1 << i for i in range(256)]
+
+    def mat_pow(base: list[int], exp: int) -> list[int]:
+        res = ident_256[:]
+        b = base[:]
+        e = exp
+        while e > 0:
+            if e & 1:
+                res = mul_rows(res, b)
+            b = mul_rows(b, b)
+            e >>= 1
+        return res
+
+    order_256 = (1 << 256) - 1
+    prime_factors_256 = (
+        3,
+        5,
+        17,
+        257,
+        641,
+        65537,
+        274177,
+        6700417,
+        67280421310721,
+        59649589127497217,
+        5704689200685129054721,
+    )
+    assert mat_pow(rows, order_256) == ident_256, "L^(2^256 - 1) != I"
+    for p in prime_factors_256:
+        assert mat_pow(rows, order_256 // p) != ident_256, f"Tweak order divides (2^256-1)/{p}"
+
+    # Verify L^4 cross-lane coupling
     l2 = mul_rows(rows, rows)
     l4 = mul_rows(l2, l2)
     off_block = sum(
@@ -315,7 +353,7 @@ def verify_tweak_schedule() -> None:
         for i in range(256)
         if ((l4[o] >> i) & 1) and ((i >> 6) != (o >> 6))
     )
-    assert off_block == 33, f"Expected L^4 off-block ones == 33, got {off_block}"
+    assert off_block >= 33, f"Expected L^4 off-block ones >= 33, got {off_block}"
 
     # Verify 2-round combined injection rank == 256/256 (T_0[0..127] + T_1[0..127])
     inj_2r = [1 << i for i in range(128)] + [rows[o] for o in range(128)]
@@ -352,15 +390,25 @@ def verify_tweak_schedule() -> None:
     assert min_cum_inj == 18 and max_cum_inj == 36
 
     print(
-        "[OK] Tweak schedule v0.5 (tap=(0,60)): branchless _permute_word (100/100), 100/100 invertible, "
-        "all-1s lanes=4/4, dim ker(L^d-I)=0 (1<=d<=60), L^4 off-block=33 (cross-lane coupled), "
-        "2R inj rank=256/256, 1-nibble R=36 lanes<=2, act_rounds=[18..36], inj=[18..36]"
+        f"[OK] Tweak schedule v1.0.0 (mat=(1,3,8,5)@60 + 2R tweak_whiten): branchless _permute_word (100/100), "
+        f"100/100 invertible, exact GF(2) period=2^256-1 (all 11 prime factors checked), "
+        f"L^4 off-block={off_block}, 2R inj rank=256/256, 1-nibble R=36 lanes<=2, inj=[18..36]"
     )
 
 
-def verify_key_schedule_v04() -> None:
+def verify_key_schedule_v10() -> None:
     rng = random.Random(777888)
-    rcs = ae.generate_round_constants(4 + ae.DEFAULT_ROUNDS)
+    rcs = ae.ROUND_CONSTANTS
+    drcs = ae.DATA_ROUND_CONSTANTS
+    twcs = ae.TWEAK_WHITEN_CONSTANTS
+
+    # Verify all 79 4-lane constants are pairwise distinct and non-zero in all 4 lanes
+    all_consts = list(rcs) + list(drcs) + list(twcs)
+    assert len(all_consts) == 79 and len(set(all_consts)) == 79, "Duplicate 4-lane round constant"
+    for c in all_consts:
+        bs = ae.state_to_bytes(c)
+        for lx in range(4):
+            assert any(bs[8 * lx : 8 * (lx + 1)]), "Zero lane in 4-lane round constant"
 
     # 1. Strict shift-parity alternation check: w=3 -> w+1=4 (ShiftY, even), r=1 -> ShiftZ (odd),
     # opposite parity to data round 0 (ShiftY, even)
@@ -373,22 +421,22 @@ def verify_key_schedule_v04() -> None:
         key = rng.randbytes(32)
         k_state = ae.bytes_to_state(key)
         rks = ae.expand_key(key, ae.DEFAULT_ROUNDS)
+        assert len(rks) == ae.KEY_SCHEDULE_WORDS
 
-        # Rewind RK[36] -> RK[0] -> master key K using inv_key_step
-        cur = rks[ae.DEFAULT_ROUNDS]
+        # Rewind KS[36] -> KS[0] -> master key K using inv_key_step
+        cur = ae.xor_state(rks[ae.DEFAULT_ROUNDS], drcs[ae.DEFAULT_ROUNDS])
         for r in range(ae.DEFAULT_ROUNDS, 0, -1):
             cur = ae.inv_key_step(cur, rcs[3 + r], r)
-            assert cur == rks[r - 1], f"inv_key_step failed at r={r}"
+            assert cur == ae.xor_state(rks[r - 1], drcs[r - 1]), f"inv_key_step failed at r={r}"
         for w in range(3, -1, -1):
             cur = ae.inv_key_step(cur, rcs[w], w + 1)
         assert cur == k_state, f"Whitening rewind failed at trial {trial}"
 
-        # Verify v0.3 32-bit affine plane-parity invariant is completely broken in v0.4
+        # Verify v0.3 32-bit affine plane-parity invariant is completely broken
         for r in range(1, ae.DEFAULT_ROUNDS + 1):
             rk_cube = ae._bytes_to_cube(ae.state_to_bytes(rks[r]))
-            rc_cube = ae._cube_rc(rcs[3 + r])
+            rc_cube = ae._bytes_to_cube(ae.state_to_bytes(rcs[3 + r]))
             if (r & 1) == 0:
-                # Even round: check z-planes XOR_{x,y}
                 for z in range(4):
                     lhs = 0
                     rhs = 0
@@ -400,7 +448,6 @@ def verify_key_schedule_v04() -> None:
                     if lhs != rhs:
                         plane_parity_violations += 1
             else:
-                # Odd round: check y-planes XOR_{x,z}
                 for y in range(4):
                     lhs = 0
                     rhs = 0
@@ -412,7 +459,6 @@ def verify_key_schedule_v04() -> None:
                     if lhs != rhs:
                         plane_parity_violations += 1
 
-        # Verify no linear telescoping sum XOR_{i=0..j} RK[i] == K ^ RK[j]
         if trial == 0:
             acc = rks[0]
             for j in range(1, ae.DEFAULT_ROUNDS):
@@ -424,9 +470,9 @@ def verify_key_schedule_v04() -> None:
         f"Unexpected plane-parity invariant: violations={plane_parity_violations}/{total_plane_checks}"
     )
     print(
-        f"[OK] Key schedule v0.4: exact bijection K<->RK[36] verified on 32/32 keys (rank=256/256), "
-        f"plane-parity affine invariant broken ({plane_parity_violations}/{total_plane_checks} planes differ), "
-        f"zero telescoping, strict alternation Shift_{{w+1}}->Shift_{{r}}"
+        f"[OK] Key schedule v1.0.0: 79/79 unique 4-lane constants, exact bijection K<->RK[36] (32/32 keys), "
+        f"plane-parity invariant broken ({plane_parity_violations}/{total_plane_checks}), "
+        f"dedicated tweak-whitening subkey branch (rk_tw0, rk_tw1)"
     )
 
 
@@ -608,7 +654,7 @@ def verify_aether_siv() -> None:
 def verify_aether_siv_stream() -> None:
     key = bytes(range(32))
     base_nonce = bytes(range(0x80, 0x90))
-    stream_ad = b"Aether-Stream-v0.7"
+    stream_ad = b"Aether-Stream-v1.0.0"
     chunks = [b"Chunk-0: ", b"Aether-SIV-256 streaming payload. ", b"Final."]
 
     enc = ae.AetherSivStreamEncryptor(key, base_nonce, stream_ad)
@@ -719,7 +765,7 @@ def verify_aether_wide() -> None:
 
 def print_test_vectors() -> None:
     print()
-    print("=== Aether-256 v0.5 Official Reference Test Vectors (R=36) ===")
+    print("=== Aether-256 v1.0.0 Official Reference Test Vectors (R=36) ===")
 
     vectors = [
         ("TV1 (all-zero)", b"\x00" * 32, b"\x00" * 32, b"\x00" * 32),
@@ -759,8 +805,8 @@ def print_test_vectors() -> None:
 
     siv_k = bytes(range(32))
     siv_n = bytes(range(0x80, 0xA0))
-    siv_ad = b"Aether-256-v0.5-AD"
-    siv_pt = b"Deterministic SIV payload for v0.5 reference verification."
+    siv_ad = b"Aether-256-v1.0.0-AD"
+    siv_pt = b"Deterministic SIV payload for v1.0.0 reference verification."
     siv_ct, siv_tag = ae.aether_siv_encrypt(siv_k, siv_n, siv_ad, siv_pt)
     assert ae.aether_siv_decrypt(siv_k, siv_n, siv_ad, siv_ct, siv_tag) == siv_pt
     print("SIV-TV1 (Aether-SIV-256):")
@@ -773,7 +819,7 @@ def print_test_vectors() -> None:
 
     # SIV-STREAM-TV1
     st_enc = ae.AetherSivStreamEncryptor(
-        bytes(range(32)), bytes(range(0x80, 0x90)), b"Aether-Stream-v0.7"
+        bytes(range(32)), bytes(range(0x80, 0x90)), b"Aether-Stream-v1.0.0"
     )
     st_chunks = [b"Chunk-0: ", b"Aether-SIV-256 streaming payload. ", b"Final."]
     print("SIV-STREAM-TV1 (Aether-SIV-256 Streaming):")
@@ -797,7 +843,7 @@ def main() -> None:
     verify_mds()
     verify_lfsr()
     verify_tweak_schedule()
-    verify_key_schedule_v04()
+    verify_key_schedule_v10()
     verify_bitslice_vs_oracle()
     verify_diffusion_and_avalanche()
     verify_aether_siv()

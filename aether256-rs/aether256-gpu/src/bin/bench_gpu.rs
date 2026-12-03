@@ -13,7 +13,7 @@ fn main() {
     let cpu_backend = resolve_backend(Backend::Auto);
     let cpu_threads = active_threads();
 
-    println!("=== Aether-256 v0.9.5 CPU (16T SIMD) vs Vendor-Neutral GPU (wgpu/WGSL) Benchmark ===");
+    println!("=== Aether-256 v1.0.0 CPU (16T SIMD) vs Vendor-Neutral GPU (wgpu/WGSL) Benchmark ===");
     println!(
         "CPU: {} ({} threads)",
         cpu_backend.name(),

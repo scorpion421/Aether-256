@@ -1,6 +1,6 @@
 [package]
 name = "aether256-gpu"
-version = "0.9.5"
+version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Optional vendor-neutral GPU compute acceleration (wgpu/WGSL: Vulkan, DX12, Metal) for Aether-256 with automatic CPU fallback"

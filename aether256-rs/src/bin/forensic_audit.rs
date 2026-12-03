@@ -1,4 +1,4 @@
-//! Forensic cryptographic & expanded multi-mode dudect audit harness for Aether-256 v0.9.5.
+//! Forensic cryptographic & expanded multi-mode dudect audit harness for Aether-256 v1.0.0.
 //!
 //! Executes:
 //! 1. Full 256 x 256 Strict Avalanche Criterion (SAC) matrix for Plaintext, Key, and Tweak flips
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use aether256::parallel::set_max_threads;
 use aether256::scalar;
 use aether256::siv::{ctr_crypt_in_place_with_backend, AetherSiv256, Backend};
-use aether256::state::{ct_eq, State};
+use aether256::state::{ct_eq, RoundKeys};
 use aether256::wide::AetherWide256;
 
 #[cfg(target_arch = "x86_64")]
@@ -165,7 +165,7 @@ fn run_sac_matrix(target: FlipTarget, label: &str, trials: usize) -> bool {
 
     let results: Vec<Vec<(usize, [u32; 256])>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(n_threads);
-        for tid in 0..n_threads {
+        for _ in 0..n_threads {
             let next_ref = &next_bit;
             handles.push(s.spawn(move || {
                 let mut local = Vec::new();
@@ -174,12 +174,15 @@ fn run_sac_matrix(target: FlipTarget, label: &str, trials: usize) -> bool {
                     FlipTarget::Key => 0x5AC0_0002_0000_0000u64,
                     FlipTarget::Tweak => 0x5AC0_0003_0000_0000u64,
                 };
-                let mut rng = XorShift64(seed_base ^ ((tid as u64 + 1) * 0x9E37_79B9_7F4A_7C15));
                 loop {
                     let in_bit = next_ref.fetch_add(1, Ordering::Relaxed);
                     if in_bit >= 256 {
                         break;
                     }
+                    // Deterministic per-(target, in_bit) PRNG seed (independent of thread scheduling).
+                    let mut rng = XorShift64(
+                        seed_base ^ ((in_bit as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    );
                     let mut counts = [0u32; 256];
                     let byte_idx = in_bit / 8;
                     let bit_mask = 1u8 << (in_bit % 8);
@@ -464,7 +467,7 @@ fn dump_nist_streams(dir: &Path) {
 
 #[derive(Clone)]
 struct Dec1xCase {
-    rks: [State; 37],
+    rks: RoundKeys,
     twk: [u8; 32],
     ct: [u8; 32],
 }
@@ -800,6 +803,81 @@ fn run_expanded_dudect() -> bool {
             }
         }
         report_dudect_row("encrypt_16x GFNI (0x00 vs 0xFF)", &c0, &c1, &mut failures);
+
+        // 7. AVX-512+GFNI+VBMI2 8x and 16x constant-time SIMD decryption (0x00 vs 0xFF)
+        c0.clear();
+        c1.clear();
+        for _ in 0..(n_per * 2 / batch) {
+            classes.clear();
+            cases.clear();
+            for i in 0..batch {
+                let cls = (i & 1) as u8;
+                if cls == 0 {
+                    cases.push((zero_rks, [[0u8; 32]; 8], [[0u8; 32]; 8]));
+                } else {
+                    cases.push((ones_rks, [[0xFFu8; 32]; 8], [[0xFFu8; 32]; 8]));
+                }
+                classes.push(cls);
+            }
+            shuffle_paired(&mut rng, &mut cases, &mut classes);
+            for i in 0..batch {
+                let (ref rks, ref tw, ref ct) = cases[i];
+                let t0 = unsafe { rdtsc_begin() };
+                let out = unsafe {
+                    simd_avx512_gfni::decrypt_8x_avx512_gfni(
+                        black_box(rks),
+                        black_box(tw),
+                        black_box(ct),
+                    )
+                };
+                let t1 = unsafe { rdtsc_end() };
+                black_box(out);
+                let dt = t1.wrapping_sub(t0);
+                if classes[i] == 0 {
+                    c0.push(dt);
+                } else {
+                    c1.push(dt);
+                }
+            }
+        }
+        report_dudect_row("decrypt_8x GFNI (0x00 vs 0xFF)", &c0, &c1, &mut failures);
+
+        c0.clear();
+        c1.clear();
+        for _ in 0..(n_per * 2 / batch) {
+            classes.clear();
+            cases16.clear();
+            for i in 0..batch {
+                let cls = (i & 1) as u8;
+                if cls == 0 {
+                    cases16.push((zero_rks, [[0u8; 32]; 16], [[0u8; 32]; 16]));
+                } else {
+                    cases16.push((ones_rks, [[0xFFu8; 32]; 16], [[0xFFu8; 32]; 16]));
+                }
+                classes.push(cls);
+            }
+            shuffle_paired(&mut rng, &mut cases16, &mut classes);
+            for i in 0..batch {
+                let (ref rks, ref tw, ref ct) = cases16[i];
+                let t0 = unsafe { rdtsc_begin() };
+                let out = unsafe {
+                    simd_avx512_gfni::decrypt_16x_avx512_gfni(
+                        black_box(rks),
+                        black_box(tw),
+                        black_box(ct),
+                    )
+                };
+                let t1 = unsafe { rdtsc_end() };
+                black_box(out);
+                let dt = t1.wrapping_sub(t0);
+                if classes[i] == 0 {
+                    c0.push(dt);
+                } else {
+                    c1.push(dt);
+                }
+            }
+        }
+        report_dudect_row("decrypt_16x GFNI (0x00 vs 0xFF)", &c0, &c1, &mut failures);
     }
 
     failures == 0
@@ -818,7 +896,7 @@ fn main() {
         }
     }
 
-    println!("=== Aether-256 v0.9.5 Forensic Cryptographic & Multi-Mode dudect Audit ===");
+    println!("=== Aether-256 v1.0.0 Forensic Cryptographic & Multi-Mode dudect Audit ===");
     let mut all_ok = true;
 
     println!();

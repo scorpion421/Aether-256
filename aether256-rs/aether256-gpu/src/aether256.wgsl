@@ -1,4 +1,4 @@
-// Vendor-neutral 32-bit WGSL bitslice compute kernels for Aether-256 v0.5 (R=36).
+// Vendor-neutral 32-bit WGSL bitslice compute kernels for Aether-256 v1.0.0 (R=36).
 // Runs identically on Vulkan, DirectX 12, and Metal (AMD, NVIDIA, Intel, Apple Silicon)
 // using only standard WGSL u32/vec4<u32> bitwise operations and zero lookup tables.
 
@@ -14,8 +14,8 @@ struct Block8 {
 };
 
 struct KernelUniforms {
-    // 37 round keys x 2 (lo, hi) = 74 vec4<u32>
-    rks: array<vec4<u32>, 74>,
+    // 37 effective data round keys + 2 tweak-whitening keys = 39 States x 2 (lo, hi) = 78 vec4<u32>
+    rks: array<vec4<u32>, 78>,
     // 32-byte tag_v (8 u32 words packed as 2 vec4<u32>)
     tag_v: array<vec4<u32>, 2>,
     // Kernel-specific parameters (see each entry point)
@@ -128,7 +128,16 @@ fn tweak_step(t: State32) -> State32 {
 
     let r_lo = (m1.lo & vec4<u32>(0x0000FFFFu)) | (m2.lo & vec4<u32>(0xFFFF0000u));
     let r_hi = (m3.hi & vec4<u32>(0x0000FFFFu)) | (m5.hi & vec4<u32>(0xFFFF0000u));
-    return State32(r_lo ^ ((r_hi >> vec4<u32>(28u)) & vec4<u32>(1u)), r_hi);
+    let b = (r_hi >> vec4<u32>(28u)) & vec4<u32>(1u);
+    let tap = vec4<u32>(b.x, b.x ^ b.y, b.w, b.x ^ b.z);
+    return State32(r_lo ^ tap, r_hi);
+}
+
+fn tweak_whiten(t_in: State32) -> State32 {
+    var t = State32(t_in.lo ^ u.rks[74u], t_in.hi ^ u.rks[75u]);
+    t = mix_x(shift_y(sub_nibbles(t)));
+    t = State32(t.lo ^ u.rks[76u], t.hi ^ u.rks[77u]);
+    return mix_x(shift_z(sub_nibbles(t)));
 }
 
 fn pack_plane8(w: u32, p: u32) -> u32 {
@@ -197,7 +206,7 @@ fn unpack_block(s: State32) -> Block8 {
 }
 
 fn encrypt_state(t_in: State32, s_in: State32) -> State32 {
-    var t = t_in;
+    var t = tweak_whiten(t_in);
     var s = s_in;
 
     for (var pair: u32 = 0u; pair < 17u; pair = pair + 1u) {

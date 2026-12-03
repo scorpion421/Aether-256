@@ -1,6 +1,6 @@
 //! Aether-Wide-256: length-preserving HCTR2-inspired custom wide-block cipher (STPRP design goal).
 //!
-//! Built purely on the frozen Aether-256 v0.5 tweakable block cipher (zero separate
+//! Built purely on the Aether-256 v1.0.0 tweakable block cipher (zero separate
 //! polynomial multiplier) using domain-separated subkeys (`dom_id = 7..12`):
 //! - `WIDE_LEAF = 7`, `WIDE_NODE = 8`, `WIDE_FINAL = 9`, `WIDE_ROOT = 10` (TDM tree hash)
 //! - `WIDE_MID = 11` (middle TBC), `WIDE_CTR = 12` (parallel XCTR tail encryption)
