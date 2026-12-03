@@ -1,0 +1,14 @@
+[package]
+name = "aether_e"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Aether-E v0.2 entangled 256-bit tweakable block cipher research PoC (two-stage light K*T, zero shift-0, Scalar/AVX2/AVX-512)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

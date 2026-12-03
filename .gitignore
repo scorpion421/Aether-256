@@ -1,0 +1,19 @@
+# Rust build outputs
+**/target/
+
+# Python caches
+**/__pycache__/
+*.py[cod]
+
+# Local LibreDB agent memory
+.agents/
+
+# Packaged release archives (attached to releases rather than tracked in Git)
+dist/
+releases/
+
+# Local temporary reports and OS artifacts
+forensic_report*.json
+*.log
+.DS_Store
+Thumbs.db

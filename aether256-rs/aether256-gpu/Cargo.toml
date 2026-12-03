@@ -1,0 +1,15 @@
+[package]
+name = "aether256-gpu"
+version = "0.9.3"
+edition = "2021"
+license = "Apache-2.0"
+description = "Optional vendor-neutral GPU compute acceleration (wgpu/WGSL: Vulkan, DX12, Metal) for Aether-256 with automatic CPU fallback"
+
+[[bin]]
+name = "bench_gpu"
+path = "src/bin/bench_gpu.rs"
+
+[dependencies]
+aether256 = { path = ".." }
+wgpu = "24"
+pollster = "0.4"
