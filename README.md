@@ -1,6 +1,6 @@
 # Aether-256
 
-[![Version](https://img.shields.io/badge/version-0.9.4-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.9.5-blue.svg)](CHANGELOG.md)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](aether256-rs/tests/cross_verify.rs)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%7C%20C99%20%7C%20Python-informational.svg)](aether256-rs/Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
@@ -8,7 +8,7 @@
 Aether-256 is a constant-time 256-bit tweakable block cipher (`256`-bit key, `256`-bit tweak, `36` rounds) with one-shot and chunked streaming `Aether-SIV-256` authenticated encryption plus length-preserving `Aether-Wide-256` wide-block encryption built on a 3D `4 x 4 x 4` bitslice SPN architecture. It delivers zero-dependency Rust (`no_std`, `alloc`, and `std`), C99 FFI bindings, and an executable Python reference with automated MILP, division-property, boomerang, and `dudect` constant-time verification.
 
 > [!IMPORTANT]
-> **Experimental cryptographic status:** Aether-256 (`v0.5` frozen specification) is an experimental, unstandardized research design. Although its software implementation, constant-time engineering, and adversarial test suites are heavily hardened, Aether-256 has **not** undergone independent third-party cryptanalysis and does **not** carry formal security proofs for `Aether-SIV-256` or `Aether-Wide-256`. Do **not** use Aether-256 to protect production secrets where standardized primitives (`AES-256-GCM-SIV`, `ChaCha20-Poly1305`, `Ascon`) are available. Independent cryptanalysis and attack attempts against the frozen `v0.5` specification are explicitly welcomed.
+> **Experimental cryptographic status:** Aether-256 (`v0.5` frozen specification) is an experimental, unstandardized research design. Although its software implementation, constant-time engineering, and adversarial test suites are heavily hardened, and idealized-primitive mode reductions are provided in [MODE_PROOFS.md](MODE_PROOFS.md), Aether-256 has **not** undergone independent third-party cryptanalysis or external peer review of its mode proofs. Do **not** use Aether-256 to protect production secrets where standardized primitives (`AES-256-GCM-SIV`, `ChaCha20-Poly1305`, `Ascon`) are available. Independent cryptanalysis and attack attempts against the frozen `v0.5` specification are explicitly welcomed.
 
 ## Table of contents
 
@@ -35,7 +35,8 @@ Aether-256 is a constant-time 256-bit tweakable block cipher (`256`-bit key, `25
 | Optional GPU compute (`aether256-gpu`) | Strictly optional vendor-neutral `wgpu`/WGSL (Vulkan, DX12, Metal) with offset-safe CPU fallback (`AetherHybridEngine`, 16 MiB crossover) and best-effort synchronous VRAM clear; RX 7900 XTX Vulkan: **`22.00 GiB/s`** VRAM-only CTR, **`1,000.69 / 1,153.01 MiB/s`** E2E 64 MiB SIV-256 |
 | Constant-time verification | Canonical `dudect` (`N=100,096`/class, L2-resident): `48/48` core (including 8x and 16x `avx512_gfni`) + `40/40` expanded multi-mode (`ct_eq`, decrypt, SIV reject, Wide-256, 8x/16x GFNI `0x00 vs 0xFF`, all `|t| < 4.5`) `PASS` |
 | Forensic assurance (`forensic_suite.py`) | **9/9 pillars `PASS` (5-state CI taxonomy: `PASS`/`SKIP`/`WARN`/`FAIL`/`ERROR`)**: 256x256 SAC (`max|z| <= 4.81`), sampled BIC (4,096 pooled output pairs), 1-nibble integral (`R=1..8`) and 24-pair weak-key probes, NIST SP 800-22-based statistical test subset (1 MiB/stream, 128 KiB sub-windows; sanity check only, not cryptanalysis), strict per-symbol x86-64 disassembly contracts (`11/11` verified including outlined 8x/16x GFNI bodies), 39/39 C99 FFI canary checks, unified live GPU fault injection + Vulkan/DX12 multi-API parity, 0 `clippy -D warnings` lints, and `2/2` Miri `-Zmiri-tree-borrows` (`state.rs`, `parallel.rs`) `PASS` |
-| Red-team cryptanalysis ([REDTEAM_REPORT.md](REDTEAM_REPORT.md)) | **5/5 offensive pillars `PASS`** (`redteam_cryptanalysis.py` + `redteam_audit`): coupled TK2 MILP (`R=6 combined dual_lb=86`, `>= 516` S-boxes over 36R), `0/65` subspaces and `0/510` nonlinear invariants preserved by `MixX`, longest impossible differential `R=6` (30R margin), 2-round slide `rank(L^2 - I) = 256/256`, real boomerang/integral/last-round key-recovery breaking `R=2..4` and collapsing at `R=5`, and `0` mode breaks on `Aether-Wide-256` and `Aether-SIV-256` |
+| Red-team cryptanalysis ([REDTEAM_REPORT.md](REDTEAM_REPORT.md)) | **Self-tested offensive suite** (`redteam_cryptanalysis.py --self-test` + `redteam_audit`, `FULL_ROUND_36_AND_MODES: NO_BREAK_OBSERVED_IN_SCOPE`): sound zero-double-counting `4W+36R` TK2 MILP `>= 235` S-boxes (`6x35 + 25` from whitening-free `W=0` `R=6`), `0/65` local `GF(2)^4` subspaces and `0/510` separable column invariants preserved by `MixX`, `40/40` distinct RCs (`38/38` unique 2R deltas, `ker(L^2-I)=0`), truncated ID/ZCLA max `R=6` (`1-nibble`), **real 5-round full 256-bit master-key recovery** (`20/20` keys at `R=5`, `0/20` at `R=6`), backward-inverted sparse-`dRK_0` + simultaneous `R0+R1` TK2 stress reach `R=4` (collapsing at `R=5`), and `0` anomalies on `Wide-256` / `SIV-256` probes |
+| Formal mode reductions ([MODE_PROOFS.md](MODE_PROOFS.md)) | Unrefereed game-hopping security reductions in the ITBC / Ideal Cipher model (`dom_id = 1..12`): `TDM-Tree` collision resistance & `epsilon`-AXU (`Lemma 1..3`), `Aether-SIV-256` MRAE/INT-CTXT (`Theorem 1`), CMT-4 key commitment (`Theorem 2`), streaming OAE2 (`Theorem 3`), and `Aether-Wide-256` STPRP (`Theorem 4`) |
 
 ## Installation and quickstart
 
@@ -125,12 +126,13 @@ cargo run --release --bin redteam_audit
 cargo test -p aether256-gpu --release
 cargo run --release -p aether256-gpu --bin bench_gpu
 
-# Run Python reference, C-FFI cross-verification, forensic assurance, and red-team suites
+# Run Python reference, C-FFI cross-verification, forensic assurance, and self-tested red-team suites
 Set-Location ..
 python verify_core.py
 python verify_ffi.py
 python forensic_suite.py --self-test
 python forensic_suite.py
+python redteam_cryptanalysis.py --self-test
 python redteam_cryptanalysis.py
 ```
 
@@ -144,11 +146,12 @@ Aether/
 |-- CHANGELOG.md                    Keep a Changelog 1.1.0 release history
 |-- LICENSE                         Apache-2.0 license
 |-- REDTEAM_REPORT.md               Offensive red-team cryptanalysis and mode-breaking report
+|-- MODE_PROOFS.md                  Formal ITBC / IC game-hopping mode reductions (SIV, Stream, Wide)
 |-- aether256.py                    Frozen Aether-256 v0.5 Python reference and 3D oracle
 |-- verify_core.py                  Algebraic, structural, diffusion, and test-vector suite
 |-- verify_ffi.py                   Python <-> Rust C-ABI FFI cross-verification
 |-- forensic_suite.py               9-pillar forensic adversarial assurance orchestrator
-|-- redteam_cryptanalysis.py        Offensive TK2 MILP, subspace, impossible-diff, and slide suite
+|-- redteam_cryptanalysis.py        Self-tested TK2 MILP (W=0/4W+R), ID/ZCLA, subspace, and 40-RC suite
 |-- milp_analysis.py                HiGHS SK/TK1 MILP active S-box bounds
 |-- p0_analysis.py                  Coupled RK/RT and bit-level DDT MILP studies
 |-- p1_analysis.py                  2R-BCT, division property, and bit-level LAT studies
@@ -158,7 +161,7 @@ Aether/
 |-- AETHER256_V04_1_REPORT.md       v0.4.1 multi-nibble BCT and parity MILP report
 |-- AETHER256_V05_REPORT.md         v0.5 spec freeze, Rust SIMD, and dudect report
 |-- aether256-rs/                   Zero-dependency Rust workspace + optional GPU crate
-|   |-- Cargo.toml                  Root no_std library crate (aether256 v0.9.4)
+|   |-- Cargo.toml                  Root no_std library crate (aether256 v0.9.5)
 |   |-- include/aether256.h         C99 FFI header and memory contracts
 |   |-- src/
 |   |   |-- lib.rs                  Crate exports and no_std/alloc feature gates

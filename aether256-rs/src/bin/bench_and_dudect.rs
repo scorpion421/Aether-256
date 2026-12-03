@@ -901,7 +901,7 @@ fn main() {
     let active = resolve_backend(Backend::Auto);
     set_max_threads(0);
     let hw_threads = active_threads();
-    println!("=== Aether-256 v0.9.4 Rust/SIMD Benchmarks & Canonical Pre-Allocated dudect Audit ===");
+    println!("=== Aether-256 v0.9.5 Rust/SIMD Benchmarks & Canonical Pre-Allocated dudect Audit ===");
     println!(
         "Target arch: {} | Active Auto backend: {} | Auto CPU threads: {}",
         std::env::consts::ARCH,

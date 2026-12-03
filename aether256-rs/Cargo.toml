@@ -5,7 +5,7 @@ default-members = [".", "aether256-ffi"]
 
 [package]
 name = "aether256"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 license = "Apache-2.0"
 description = "Constant-time Aether-256 v0.5 tweakable block cipher, Aether-SIV-256 (one-shot + streaming), and Aether-Wide-256 with AVX2/AVX-512/GFNI/VBMI2"

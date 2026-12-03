@@ -1,4 +1,4 @@
-//! Forensic cryptographic & expanded multi-mode dudect audit harness for Aether-256 v0.9.4.
+//! Forensic cryptographic & expanded multi-mode dudect audit harness for Aether-256 v0.9.5.
 //!
 //! Executes:
 //! 1. Full 256 x 256 Strict Avalanche Criterion (SAC) matrix for Plaintext, Key, and Tweak flips
@@ -818,7 +818,7 @@ fn main() {
         }
     }
 
-    println!("=== Aether-256 v0.9.4 Forensic Cryptographic & Multi-Mode dudect Audit ===");
+    println!("=== Aether-256 v0.9.5 Forensic Cryptographic & Multi-Mode dudect Audit ===");
     let mut all_ok = true;
 
     println!();

@@ -2,7 +2,7 @@
 #define AETHER256_H
 
 /*
- * Aether-256 v0.9.4 C99 FFI header (`aether256_ffi.dll` / `libaether256_ffi.so` / `aether256_ffi.lib`).
+ * Aether-256 v0.9.5 C99 FFI header (`aether256_ffi.dll` / `libaether256_ffi.so` / `aether256_ffi.lib`).
  *
  * General contracts:
  * - Block, key, tweak, and authentication tag sizes are fixed at 32 bytes.

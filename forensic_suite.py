@@ -1,4 +1,4 @@
-"""Aether-256 v0.9.4: 8-Pillar Forensic Adversarial Assurance Suite.
+"""Aether-256 v0.9.5: 8-Pillar Forensic Adversarial Assurance Suite.
 
 Executes and scores (strict 5-state taxonomy: PASS, SKIP, WARN, FAIL, ERROR):
   Pillar 1a : Reduced-round empirical 1-nibble integral (R=1..8) and SAC curve (R=1..12)
@@ -925,7 +925,7 @@ def self_test_decision_logic() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Aether-256 v0.9.4 Forensic Adversarial Assurance Suite")
+    parser = argparse.ArgumentParser(description="Aether-256 v0.9.5 Forensic Adversarial Assurance Suite")
     parser.add_argument(
         "--report",
         type=Path,
@@ -954,9 +954,9 @@ def main() -> None:
         return
 
     t_start = time.time()
-    report: dict = {"version": "0.9.4", "pillars": {}}
+    report: dict = {"version": "0.9.5", "pillars": {}}
     print("===========================================================================")
-    print("  Aether-256 v0.9.4: 8-Pillar Forensic Adversarial Assurance Suite")
+    print("  Aether-256 v0.9.5: 8-Pillar Forensic Adversarial Assurance Suite")
     print("===========================================================================")
 
     # Pillar 1a (Python reduced-round)

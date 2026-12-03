@@ -4,6 +4,23 @@ All notable changes to Aether-256 are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.5] - 2026-12-03
+
+### Added
+
+- Added formal game-hopping security reductions in the Ideal Tweakable Block Cipher (ITBC) and Ideal Cipher (IC) models in `MODE_PROOFS.md`, covering the 12-domain subkey derivation matrix (`dom_id = 1..12`), fixed-topology `TDM-Tree` collision resistance and `epsilon`-AXU proof (`Lemma 1..3`), `Aether-SIV-256` MRAE/INT-CTXT (`Theorem 1`), CMT-4 key commitment (`Theorem 2`), streaming OAE2 (`Theorem 3`), and `Aether-Wide-256` STPRP (`Theorem 4`, explicitly covering `len = 32` XEX, `T = ""` vs `0x00` length separation, and short-tail `1..31` byte collisions).
+- Added a real **full 256-bit master-key recovery attack on 5-round Aether-256** (`Sim 2b` in `redteam_audit.rs`) combining 4-round integral balance, partial R5 nibble decryption (`128` chosen plaintexts per key), and exact bijective key-schedule inversion (`20/20` exact 256-bit master keys recovered with `64.00/64` unique nibbles at `R=5`, collapsing to `0/20` at `R=6`).
+- Upgraded the TK2 known-key-difference stress suite (`Sim 3`) with exact `256 x 256` `GF(2)` simultaneous Round-0 + Round-1 tweak cancellation (`Mode C`, strengthening `R=2` to `max|z| = 128.00`) and a stronger backward key-schedule inversion construction (`Mode D`: sparse 1-nibble `dRK_0` inverted through 4 whitening rounds to real master keys `(K_1, K_2)` + simultaneous `R0+R1` cancellation -> verified `0/64` active R0 nibbles and `2/64` R1 nibbles, doubling empirical TK2 reach to `R=4` before collapsing cleanly at `R=5`).
+- Added whitening-free internal-window MILP (`W=0`, `R=4, 6`), exact 4-round whitening MILP (`OPT = 25`), key-budgeted `W=0` `R=6` `data_only` Pareto queries (`n_key <= 32, 48, 64, 96`), multi-pattern Impossible-Differential and dual Zero-Correlation Linear Approximation (ZCLA) scanning (`1-nibble`, `1-column`, `1-lane`), and `python redteam_cryptanalysis.py --self-test` (verifying 64-nibble forward shift parity, `GF(2)` dual-cancel solver, backward KS inversion, and MILP constraint soundness against live `aether256.py` Mode-D trails).
+
+### Changed
+
+- Fixed all P0, P1, and P2 cryptanalytic reporting and harness findings from external review without modifying the frozen Aether-256 v0.5 cipher specification:
+  - Removed the invalid probability-impossibility claim (`2^-592` key-pair non-existence) and removed the invalid 6x whitening-duplicated 36-round MILP extrapolation (`516`), replacing it with a mathematically sound zero-double-counting `4W + 36R` combined S-box lower bound (`>= 235` S-boxes from `6 x 35 + 25` via disjoint whitening-free `W=0` `R=6` windows).
+  - Fixed `_shift_perm()` in `redteam_cryptanalysis.py` from inverse `(y - x)` / `(z - x)` to exact forward `(y + x) & 3` / `(z + x) & 3` (with automated 64-nibble parity assertion against `aether256.py`), confirming unchanged `R=6` (`1-nibble -> 1-nibble`) bounds.
+  - Corrected `Sim 2` (4-bit differential last-round recovery) to remove the non-selective `dx == 0` explanation, report `strict_rank1` and `tied_rank1` separately, and explain `R=3` anti-correlation with the fixed `DDT[1]` template.
+  - Expanded round-constant and 2-round slide checks to all `40` actual key-schedule constants (`40/40` distinct, `38/38` unique nonzero 2-round deltas), narrowed local subspace/separable invariant claims (explicitly noting `MixX` preservation of the global diagonal subspace `U = {(a,a,a,a)}`) and `ker(L^2 - I) = {0}` fixed-tweak scope, clarified `Sim 5`/`Sim 6` probe scopes, and replaced `PASS`/`FAIL` in the red-team suite with cryptanalytic finding statuses (`REDUCED_ROUND_BREAK_CONFIRMED`, `NO_BREAK_OBSERVED_IN_SCOPE`, `ATTACK_FOUND`, `HARNESS_ERROR`).
+
 ## [0.9.4] - 2026-12-03
 
 ### Added
