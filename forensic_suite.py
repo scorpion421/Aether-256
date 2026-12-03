@@ -1,4 +1,4 @@
-"""Aether-256 v0.9.3: 8-Pillar Forensic Adversarial Assurance Suite.
+"""Aether-256 v0.9.4: 8-Pillar Forensic Adversarial Assurance Suite.
 
 Executes and scores (strict 5-state taxonomy: PASS, SKIP, WARN, FAIL, ERROR):
   Pillar 1a : Reduced-round empirical 1-nibble integral (R=1..8) and SAC curve (R=1..12)
@@ -358,6 +358,9 @@ DISASM_SYMBOL_POLICIES: dict[str, dict[str, int | bool]] = {
     "encrypt_4x_avx2": {"max_jcc": 0, "require_zero_stores": False},
     "encrypt_8x_avx512": {"max_jcc": 0, "require_zero_stores": False},
     "encrypt_8x_avx512_gfni": {"max_jcc": 0, "require_zero_stores": False},
+    "encrypt_16x_avx512_gfni": {"max_jcc": 0, "require_zero_stores": False},
+    "encrypt_state_8x_gfni_with_consts": {"max_jcc": 2, "require_zero_stores": False},
+    "encrypt_state_16x_gfni_with_consts": {"max_jcc": 2, "require_zero_stores": False},
 }
 
 
@@ -871,6 +874,9 @@ def self_test_decision_logic() -> None:
             "encrypt_4x_avx2": "vpxor ymm0, ymm0, ymm0\nret",
             "encrypt_8x_avx512": "vpxorq zmm0, zmm0, zmm0\nret",
             "encrypt_8x_avx512_gfni": "vgf2p8affineqb zmm0, zmm1, zmm2, 0\nret",
+            "encrypt_16x_avx512_gfni": "vgf2p8affineqb zmm0, zmm1, zmm2, 0\nret",
+            "encrypt_state_8x_gfni_with_consts": "vgf2p8affineqb zmm0, zmm1, zmm2, 0\njne .L0\nret",
+            "encrypt_state_16x_gfni_with_consts": "vgf2p8affineqb zmm0, zmm1, zmm2, 0\njne .L0\nret",
         }
         if overrides:
             bodies.update(overrides)
@@ -884,7 +890,7 @@ def self_test_decision_logic() -> None:
         return "\n".join(out_lines)
 
     good = audit_disassembly_text(make_asm(), verbose=False)
-    assert good["status"] == "PASS" and good["verified_symbols"] == 8 and good["missing_symbols"] == 0
+    assert good["status"] == "PASS" and good["verified_symbols"] == 11 and good["missing_symbols"] == 0
 
     # Missing symbol MUST fail (never silently PASS)
     miss = audit_disassembly_text(make_asm(omit={"encrypt_block"}), verbose=False)
@@ -919,7 +925,7 @@ def self_test_decision_logic() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Aether-256 v0.9.3 Forensic Adversarial Assurance Suite")
+    parser = argparse.ArgumentParser(description="Aether-256 v0.9.4 Forensic Adversarial Assurance Suite")
     parser.add_argument(
         "--report",
         type=Path,
@@ -948,9 +954,9 @@ def main() -> None:
         return
 
     t_start = time.time()
-    report: dict = {"version": "0.9.3", "pillars": {}}
+    report: dict = {"version": "0.9.4", "pillars": {}}
     print("===========================================================================")
-    print("  Aether-256 v0.9.3: 8-Pillar Forensic Adversarial Assurance Suite")
+    print("  Aether-256 v0.9.4: 8-Pillar Forensic Adversarial Assurance Suite")
     print("===========================================================================")
 
     # Pillar 1a (Python reduced-round)

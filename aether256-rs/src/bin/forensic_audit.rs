@@ -1,4 +1,4 @@
-//! Forensic cryptographic & expanded multi-mode dudect audit harness for Aether-256 v0.9.3.
+//! Forensic cryptographic & expanded multi-mode dudect audit harness for Aether-256 v0.9.4.
 //!
 //! Executes:
 //! 1. Full 256 x 256 Strict Avalanche Criterion (SAC) matrix for Plaintext, Key, and Tweak flips
@@ -716,13 +716,9 @@ fn run_expanded_dudect() -> bool {
         }
     }
 
-    // 5. AVX-512+GFNI extreme Hamming-weight class (0x00 vs 0xFF)
+    // 5. AVX-512+GFNI+VBMI2 extreme Hamming-weight class (0x00 vs 0xFF): 8x and 16x
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("gfni")
-    {
+    if aether256::siv::resolve_backend(Backend::Avx512Gfni).is_avx512_gfni() {
         let n_per = 100_096usize;
         let batch = 512usize;
         let zero_rks = scalar::expand_key(&[0u8; 32]);
@@ -765,6 +761,45 @@ fn run_expanded_dudect() -> bool {
             }
         }
         report_dudect_row("encrypt_8x GFNI (0x00 vs 0xFF)", &c0, &c1, &mut failures);
+
+        // 6. AVX-512+GFNI+VBMI2 16-way interleaved extreme Hamming-weight class (0x00 vs 0xFF)
+        c0.clear();
+        c1.clear();
+        let mut cases16 = Vec::with_capacity(batch);
+        for _ in 0..(n_per * 2 / batch) {
+            classes.clear();
+            cases16.clear();
+            for i in 0..batch {
+                let cls = (i & 1) as u8;
+                if cls == 0 {
+                    cases16.push((zero_rks, [[0u8; 32]; 16], [[0u8; 32]; 16]));
+                } else {
+                    cases16.push((ones_rks, [[0xFFu8; 32]; 16], [[0xFFu8; 32]; 16]));
+                }
+                classes.push(cls);
+            }
+            shuffle_paired(&mut rng, &mut cases16, &mut classes);
+            for i in 0..batch {
+                let (ref rks, ref tw, ref pt) = cases16[i];
+                let t0 = unsafe { rdtsc_begin() };
+                let out = unsafe {
+                    simd_avx512_gfni::encrypt_16x_avx512_gfni(
+                        black_box(rks),
+                        black_box(tw),
+                        black_box(pt),
+                    )
+                };
+                let t1 = unsafe { rdtsc_end() };
+                black_box(out);
+                let dt = t1.wrapping_sub(t0);
+                if classes[i] == 0 {
+                    c0.push(dt);
+                } else {
+                    c1.push(dt);
+                }
+            }
+        }
+        report_dudect_row("encrypt_16x GFNI (0x00 vs 0xFF)", &c0, &c1, &mut failures);
     }
 
     failures == 0
@@ -783,7 +818,7 @@ fn main() {
         }
     }
 
-    println!("=== Aether-256 v0.9.3 Forensic Cryptographic & Multi-Mode dudect Audit ===");
+    println!("=== Aether-256 v0.9.4 Forensic Cryptographic & Multi-Mode dudect Audit ===");
     let mut all_ok = true;
 
     println!();

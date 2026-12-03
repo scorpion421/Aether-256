@@ -4,6 +4,22 @@ All notable changes to Aether-256 are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.4] - 2026-12-03
+
+### Added
+
+- Added an offensive red-team cryptanalysis and mode-breaking suite (`redteam_cryptanalysis.py`, `aether256-rs/src/bin/redteam_audit.rs`) and a public technical summary (`REDTEAM_REPORT.md`) targeting the frozen Aether-256 v0.5 specification, `Aether-SIV-256` (one-shot and streaming), and `Aether-Wide-256`. It exercises coupled TK2 (`dK + dT`) MILP bounds (`RK-RT data_only` and `combined`), exhaustive invariant-subspace and nonlinear-invariant scans (`0/65` subspaces and `0/510` invariants preserved by `MixX`), exhaustive truncated impossible differentials (max `R=6`, 30-round margin), 2-round slide analysis (`rank(L^2 - I) = 256/256`), and six native Rust attack simulations (real boomerang quartets, real last-round key recovery breaking `R=2..4` and collapsing at `R=5`, active TK2 lane cancellation collapsing at `R=3`, higher-order integrals `d=4..16`, `Aether-Wide-256` STPRP CCA/splicing, and `Aether-SIV-256` tree-substitution/nonce-misuse/key-commitment probes).
+- Added a public 16-way interleaved `AVX-512 + GFNI + VBMI2` encryption entry point (`encrypt_16x_avx512_gfni`) with bit-exact scalar parity tests in `cross_verify.rs`, canonical `dudect` timing checks in `bench_and_dudect` (`48/48` stats) and `forensic_audit` (`40/40` stats), and expanded x86-64 release disassembly verification in `forensic_suite.py` (`11/11` symbols covering both wrapper functions and the outlined 8-way and 16-way 36-round bodies).
+
+### Security
+
+- Gated the `avx512_gfni` backend on runtime and compile-time `avx512vbmi2` support alongside `avx512f`, `avx512bw`, `avx512vl`, and `gfni` across `siv.rs`, `cross_verify.rs`, and `forensic_audit.rs`, ensuring older AVX-512+GFNI CPUs without `avx512vbmi2` cleanly select the standard `avx512` backend instead of executing unsupported `vpshldw` instructions.
+
+### Changed
+
+- Upgraded the `AVX-512 + GFNI` SIMD kernel (`simd_avx512_gfni.rs`) without altering the frozen `v0.5` cipher specification: replaced blend chains with merge-masked `vgf2p8affineqb` in `ShiftZ` (`6 -> 3` ops/plane) and `avx512vbmi2` `vpshldw` rotations in `ShiftY` (`10 -> 3` ops/plane) and `permute_word` (`20 -> 9` ops/plane), switched tweak injection to masked 32-bit XOR (freeing a ZMM register), replaced scalar SWAR pack/unpack and CTR counter loops with pure AVX-512 vector transposes, fused CTR XOR and interleaved TDM `(L, R)` loads directly in ZMM registers, and added 2-way interleaved 16-block CTR/TDM pipelines.
+- Boosted Zen 4 (`Ryzen 7 7800X3D`, `avx512_gfni`) CPU throughput substantially while keeping all 36 rounds and `v0.5` reference vectors bit-identical: `1T CTR 64 KiB` `257.81 -> 422.34 MiB/s` (`+63.8%`, `9.48 cyc/B`; `1T CTR 4 MiB` `450.62 MiB/s`), `1T SIV-256 64 KiB` `116.07 / 117.45 -> 210.87 / 214.22 MiB/s` (`+81.7% / +82.4%`), `1T Wide-256 4 KiB` `56.17 / 55.92 -> 76.37 / 77.13 MiB/s` (`+36.0% / +37.9%`), `16T CTR 4 MiB` `2,207.18 -> 3,415.34 MiB/s` (`+54.7%`), and `16T SIV-256 4 MiB` `759.84 / 781.50 -> 1,096.52 / 1,118.92 MiB/s` (`+44.3% / +43.2%`).
+
 ## [0.9.3] - 2026-12-03
 
 ### Security

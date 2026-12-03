@@ -72,8 +72,10 @@ pub fn resolve_backend(requested: Backend) -> ResolvedBackend {
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vl");
         let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        let has_avx512_gfni =
-            has_avx512 && has_avx2 && std::arch::is_x86_feature_detected!("gfni");
+        let has_avx512_gfni = has_avx512
+            && has_avx2
+            && std::arch::is_x86_feature_detected!("gfni")
+            && std::arch::is_x86_feature_detected!("avx512vbmi2");
         let kind = match requested {
             Backend::Auto => {
                 if has_avx512_gfni {
@@ -101,7 +103,9 @@ pub fn resolve_backend(requested: Backend) -> ResolvedBackend {
             target_feature = "avx512vl"
         ));
         let has_avx2 = cfg!(target_feature = "avx2");
-        let has_avx512_gfni = has_avx512 && has_avx2 && cfg!(target_feature = "gfni");
+        let has_avx512_gfni = has_avx512
+            && has_avx2
+            && cfg!(all(target_feature = "gfni", target_feature = "avx512vbmi2"));
         let kind = match requested {
             Backend::Auto => {
                 if has_avx512_gfni {
@@ -359,7 +363,47 @@ fn compress_leaves_zero_copy_seq(
 
     #[cfg(target_arch = "x86_64")]
     {
-        if (backend.is_avx512_gfni() || backend.is_avx512()) && i + 8 <= n {
+        if backend.is_avx512_gfni() && i + 8 <= n {
+            // Fast path: when all remaining contiguous 8-leaf groups lie strictly inside `pt`,
+            // compress straight from `pt` into `out` in ZMMs with zero stack copies.
+            while i + 8 <= n {
+                let byte_base = (start_leaf + i) * 64;
+                if byte_base >= ad.len() && pt.len().saturating_sub(byte_base - ad.len()) >= 8 * 64
+                {
+                    let p_base = byte_base - ad.len();
+                    let avail_groups = ((pt.len() - p_base) / 512).min((n - i) / 8);
+                    let pt_slice = &pt[p_base..p_base + avail_groups * 512];
+                    // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 + GFNI + VBMI2.
+                    let done = unsafe {
+                        simd_avx512_gfni::tdm_compress_interleaved_bulk_avx512_gfni(
+                            leaf_rks,
+                            pt_slice,
+                            &mut out[i..i + avail_groups * 8],
+                        )
+                    };
+                    i += done;
+                } else {
+                    let mut lefts = [[0u8; 32]; 8];
+                    let mut rights = [[0u8; 32]; 8];
+                    let mut k = 0usize;
+                    while k < 8 {
+                        let (l, r) = load_leaf_64(ad, pt, byte_base + k * 64);
+                        lefts[k] = l;
+                        rights[k] = r;
+                        k += 1;
+                    }
+                    // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 + GFNI + VBMI2.
+                    let mut res = unsafe {
+                        simd_avx512_gfni::tdm_compress_8x_avx512_gfni(leaf_rks, &lefts, &rights)
+                    };
+                    out[i..i + 8].copy_from_slice(&res);
+                    zeroize_blocks(&mut lefts);
+                    zeroize_blocks(&mut rights);
+                    zeroize_blocks(&mut res);
+                    i += 8;
+                }
+            }
+        } else if backend.is_avx512() && i + 8 <= n {
             while i + 8 <= n {
                 let mut lefts = [[0u8; 32]; 8];
                 let mut rights = [[0u8; 32]; 8];
@@ -383,14 +427,9 @@ fn compress_leaves_zero_copy_seq(
                         k += 1;
                     }
                 }
-                // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 (+GFNI) support.
-                let mut res = if backend.is_avx512_gfni() {
-                    unsafe {
-                        simd_avx512_gfni::tdm_compress_8x_avx512_gfni(leaf_rks, &lefts, &rights)
-                    }
-                } else {
-                    unsafe { simd_avx512::tdm_compress_8x_avx512(leaf_rks, &lefts, &rights) }
-                };
+                // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 support.
+                let mut res =
+                    unsafe { simd_avx512::tdm_compress_8x_avx512(leaf_rks, &lefts, &rights) };
                 out[i..i + 8].copy_from_slice(&res);
                 zeroize_blocks(&mut lefts);
                 zeroize_blocks(&mut rights);
@@ -499,7 +538,23 @@ fn compress_pairs_seq(
 
     #[cfg(target_arch = "x86_64")]
     {
-        if (backend.is_avx512_gfni() || backend.is_avx512()) && i + 8 <= pairs {
+        if backend.is_avx512_gfni() && i + 8 <= pairs {
+            let n_groups = (pairs - i) / 8;
+            let byte_len = n_groups * 512;
+            // SAFETY: `nodes` is `&[[u8; 32]]` with length `>= 2 * (i + n_groups * 8)`,
+            // which has contiguous byte representation of `byte_len` bytes, and
+            // `ResolvedBackend` guarantees AVX-512 + GFNI + VBMI2 support.
+            let done = unsafe {
+                let nodes_bytes =
+                    core::slice::from_raw_parts(nodes[2 * i..].as_ptr() as *const u8, byte_len);
+                simd_avx512_gfni::tdm_compress_interleaved_bulk_avx512_gfni(
+                    node_rks,
+                    nodes_bytes,
+                    &mut out[i..i + n_groups * 8],
+                )
+            };
+            i += done;
+        } else if backend.is_avx512() && i + 8 <= pairs {
             while i + 8 <= pairs {
                 let mut lefts = [[0u8; 32]; 8];
                 let mut rights = [[0u8; 32]; 8];
@@ -510,14 +565,9 @@ fn compress_pairs_seq(
                     rights[k] = nodes[idx + 1];
                     k += 1;
                 }
-                // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 (+GFNI) support.
-                let mut res = if backend.is_avx512_gfni() {
-                    unsafe {
-                        simd_avx512_gfni::tdm_compress_8x_avx512_gfni(node_rks, &lefts, &rights)
-                    }
-                } else {
-                    unsafe { simd_avx512::tdm_compress_8x_avx512(node_rks, &lefts, &rights) }
-                };
+                // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 support.
+                let mut res =
+                    unsafe { simd_avx512::tdm_compress_8x_avx512(node_rks, &lefts, &rights) };
                 out[i..i + 8].copy_from_slice(&res);
                 zeroize_blocks(&mut lefts);
                 zeroize_blocks(&mut rights);
@@ -627,15 +677,23 @@ fn ctr_crypt_full_blocks_copy_seq(
 
     #[cfg(target_arch = "x86_64")]
     {
-        if (backend.is_avx512_gfni() || backend.is_avx512()) && blk_idx + 8 <= n_full {
+        if backend.is_avx512_gfni() && blk_idx + 8 <= n_full {
+            // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 + GFNI + VBMI2.
+            let done = unsafe {
+                simd_avx512_gfni::ctr_crypt_bulk_copy_avx512_gfni(
+                    rks,
+                    tag_v,
+                    base_blk_idx.wrapping_add(blk_idx as u64),
+                    &src[blk_idx * 32..],
+                    &mut dst[blk_idx * 32..],
+                )
+            };
+            blk_idx += done;
+        } else if backend.is_avx512() && blk_idx + 8 <= n_full {
             while blk_idx + 8 <= n_full {
                 let ctr = base_blk_idx + blk_idx as u64;
-                // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 (+GFNI) support.
-                let mut kss = if backend.is_avx512_gfni() {
-                    unsafe { simd_avx512_gfni::ctr_keystream_8x_avx512_gfni(rks, tag_v, ctr) }
-                } else {
-                    unsafe { simd_avx512::ctr_keystream_8x_avx512(rks, tag_v, ctr) }
-                };
+                // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 support.
+                let mut kss = unsafe { simd_avx512::ctr_keystream_8x_avx512(rks, tag_v, ctr) };
                 let mut k = 0usize;
                 while k < 8 {
                     let off = (blk_idx + k) * 32;
@@ -775,15 +833,22 @@ fn ctr_crypt_full_blocks_seq(
 
     #[cfg(target_arch = "x86_64")]
     {
-        if (backend.is_avx512_gfni() || backend.is_avx512()) && blk_idx + 8 <= n_full {
+        if backend.is_avx512_gfni() && blk_idx + 8 <= n_full {
+            // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 + GFNI + VBMI2.
+            let done = unsafe {
+                simd_avx512_gfni::ctr_crypt_bulk_in_place_avx512_gfni(
+                    rks,
+                    tag_v,
+                    base_blk_idx.wrapping_add(blk_idx as u64),
+                    &mut buf[blk_idx * 32..],
+                )
+            };
+            blk_idx += done;
+        } else if backend.is_avx512() && blk_idx + 8 <= n_full {
             while blk_idx + 8 <= n_full {
                 let ctr = base_blk_idx + blk_idx as u64;
-                // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 (+GFNI) support.
-                let mut kss = if backend.is_avx512_gfni() {
-                    unsafe { simd_avx512_gfni::ctr_keystream_8x_avx512_gfni(rks, tag_v, ctr) }
-                } else {
-                    unsafe { simd_avx512::ctr_keystream_8x_avx512(rks, tag_v, ctr) }
-                };
+                // SAFETY: Sealed `ResolvedBackend` token guarantees AVX-512 support.
+                let mut kss = unsafe { simd_avx512::ctr_keystream_8x_avx512(rks, tag_v, ctr) };
                 let mut k = 0usize;
                 while k < 8 {
                     let off = (blk_idx + k) * 32;

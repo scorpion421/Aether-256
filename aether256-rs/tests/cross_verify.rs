@@ -267,6 +267,24 @@ fn test_simd_primitives_and_1000_blocks_parity() {
             }
         }
 
+        if has_avx512_gfni {
+            for batch in 0..10 {
+                let mut tweaks16 = [[0u8; 32]; 16];
+                let mut pts16 = [[0u8; 32]; 16];
+                for i in 0..16 {
+                    rng.fill_bytes(&mut tweaks16[i]);
+                    rng.fill_bytes(&mut pts16[i]);
+                }
+                let mut sc16 = [[0u8; 32]; 16];
+                for i in 0..16 {
+                    sc16[i] = scalar::encrypt_block_with_rks(&rks, &tweaks16[i], &pts16[i]);
+                }
+                let g16 =
+                    unsafe { simd_avx512_gfni::encrypt_16x_avx512_gfni(&rks, &tweaks16, &pts16) };
+                assert_eq!(g16, sc16, "AVX-512+GFNI 16x batch {batch} mismatch");
+            }
+        }
+
         // CTR cross-check over non-aligned multi-block payload
         let mut ctr_tag = [0u8; 32];
         let mut payload = vec![0u8; 1009];
@@ -368,8 +386,10 @@ fn test_backend_resolution_no_silent_fallback() {
         let cpu_avx512 = std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vl");
-        let cpu_avx512_gfni =
-            cpu_avx512 && cpu_avx2 && std::arch::is_x86_feature_detected!("gfni");
+        let cpu_avx512_gfni = cpu_avx512
+            && cpu_avx2
+            && std::arch::is_x86_feature_detected!("gfni")
+            && std::arch::is_x86_feature_detected!("avx512vbmi2");
         assert_eq!(resolve_backend(Backend::Avx2).is_avx2(), cpu_avx2);
         assert_eq!(resolve_backend(Backend::Avx512).is_avx512(), cpu_avx512);
         assert_eq!(

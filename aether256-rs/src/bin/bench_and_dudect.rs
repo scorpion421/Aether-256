@@ -167,6 +167,13 @@ struct Enc8xCase {
     pt: [[u8; 32]; 8],
 }
 
+#[derive(Clone)]
+struct Enc16xCase {
+    rks: [State; 37],
+    twk: [[u8; 32]; 16],
+    pt: [[u8; 32]; 16],
+}
+
 fn run_dudect_profile(label: &str, all_zero_class0: bool, rng: &mut XorShift64) {
     // 512 entries per batch fit cleanly inside Zen 4's 1 MiB L2 cache (< 880 KiB max).
     const BATCH_SIZE: usize = 512;
@@ -460,6 +467,68 @@ fn run_dudect_profile(label: &str, all_zero_class0: bool, rng: &mut XorShift64) 
             }
         }
         print_dudect_row("encrypt_8x (GFNI)", &c0, &c1);
+
+        // 6. encrypt_16x (AVX-512 + GFNI + VBMI2 interleaved)
+        let mut fixed_tw16 = [fixed_twk; 16];
+        let mut fixed_pt16 = [fixed_pt; 16];
+        if !all_zero_class0 {
+            for j in 0..16 {
+                rng.fill_bytes(&mut fixed_tw16[j]);
+                rng.fill_bytes(&mut fixed_pt16[j]);
+            }
+        }
+        let fixed_16x = Enc16xCase {
+            rks: fixed_rks,
+            twk: fixed_tw16,
+            pt: fixed_pt16,
+        };
+        let mut e16_inputs = vec![fixed_16x.clone(); BATCH_SIZE];
+        for _ in 0..5_000 {
+            black_box(unsafe {
+                simd_avx512_gfni::encrypt_16x_avx512_gfni(
+                    black_box(&fixed_16x.rks),
+                    black_box(&fixed_16x.twk),
+                    black_box(&fixed_16x.pt),
+                )
+            });
+        }
+        c0.clear();
+        c1.clear();
+        for _ in 0..ROUNDS {
+            for i in 0..HALF {
+                e16_inputs[i] = fixed_16x.clone();
+                classes[i] = 0;
+            }
+            for i in HALF..BATCH_SIZE {
+                let mut k = [0u8; 32];
+                rng.fill_bytes(&mut k);
+                e16_inputs[i].rks = scalar::expand_key(&k);
+                for j in 0..16 {
+                    rng.fill_bytes(&mut e16_inputs[i].twk[j]);
+                    rng.fill_bytes(&mut e16_inputs[i].pt[j]);
+                }
+                classes[i] = 1;
+            }
+            shuffle_paired(rng, &mut e16_inputs, &mut classes);
+            for i in 0..BATCH_SIZE {
+                let item = black_box(&e16_inputs[i]);
+                let t0 = unsafe { rdtsc_begin() };
+                let ct = unsafe {
+                    simd_avx512_gfni::encrypt_16x_avx512_gfni(&item.rks, &item.twk, &item.pt)
+                };
+                let t1 = unsafe { rdtsc_end() };
+                black_box(ct);
+                times[i] = t1.wrapping_sub(t0);
+            }
+            for i in 0..BATCH_SIZE {
+                if classes[i] == 0 {
+                    c0.push(times[i]);
+                } else {
+                    c1.push(times[i]);
+                }
+            }
+        }
+        print_dudect_row("encrypt_16x (GFNI 16x)", &c0, &c1);
     }
 }
 
@@ -832,7 +901,7 @@ fn main() {
     let active = resolve_backend(Backend::Auto);
     set_max_threads(0);
     let hw_threads = active_threads();
-    println!("=== Aether-256 v0.9.3 Rust/SIMD Benchmarks & Canonical Pre-Allocated dudect Audit ===");
+    println!("=== Aether-256 v0.9.4 Rust/SIMD Benchmarks & Canonical Pre-Allocated dudect Audit ===");
     println!(
         "Target arch: {} | Active Auto backend: {} | Auto CPU threads: {}",
         std::env::consts::ARCH,

@@ -5,10 +5,10 @@ default-members = [".", "aether256-ffi"]
 
 [package]
 name = "aether256"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 license = "Apache-2.0"
-description = "Constant-time Aether-256 v0.5 tweakable block cipher, Aether-SIV-256 (one-shot + streaming), and Aether-Wide-256 with AVX2/AVX-512/GFNI"
+description = "Constant-time Aether-256 v0.5 tweakable block cipher, Aether-SIV-256 (one-shot + streaming), and Aether-Wide-256 with AVX2/AVX-512/GFNI/VBMI2"
 
 [lib]
 name = "aether256"
@@ -21,6 +21,11 @@ required-features = ["std"]
 [[bin]]
 name = "forensic_audit"
 path = "src/bin/forensic_audit.rs"
+required-features = ["std"]
+
+[[bin]]
+name = "redteam_audit"
+path = "src/bin/redteam_audit.rs"
 required-features = ["std"]
 
 [features]

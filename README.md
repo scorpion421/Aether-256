@@ -1,6 +1,6 @@
 # Aether-256
 
-[![Version](https://img.shields.io/badge/version-0.9.3-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.9.4-blue.svg)](CHANGELOG.md)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](aether256-rs/tests/cross_verify.rs)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%7C%20C99%20%7C%20Python-informational.svg)](aether256-rs/Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
@@ -27,14 +27,15 @@ Aether-256 is a constant-time 256-bit tweakable block cipher (`256`-bit key, `25
 | Key and tweak schedules | Bijective 3D key schedule (`rank=256/256`); cross-lane LFSR tweak `tap=(0,60)` (`d_min = 366,503,875,925`, `SK >= 360`, `TK1 >= 150` S-boxes) |
 | Authenticated encryption | `Aether-SIV-256`: parallel Tweakable Davies-Meyer binary-tree SIV (one-shot `dom_id=1..5`) plus constant-RAM chunked streaming (`dom_id=6`, sequence-indexed, `is_final`, tag-chained, explicit `finish()` truncation check) |
 | Wide-block encryption | `Aether-Wide-256`: length-preserving unauthenticated HCTR2-inspired custom construction (STPRP design goal, `len >= 32`, `tweak <= 32`, `dom_id=7..12`); no authentication tag and HCTR2 proofs do not transfer automatically |
-| Runtime SIMD backends | `scalar`, `avx2` (4x), `avx512` (8x), and `avx512_gfni` (8x `vgf2p8affineqb`), safely resolved via sealed `ResolvedBackend` |
+| Runtime SIMD backends | `scalar`, `avx2` (4x), `avx512` (8x), and `avx512_gfni` (8x/16x interleaved `vgf2p8affineqb` + `avx512vbmi2` `vpshldw` + pure AVX-512 pack/unpack), safely resolved via sealed `ResolvedBackend` |
 | CPU multi-threading | Zero-dependency persistent scoped worker pool (`std`-gated, transparent 1T fallback under `no_std`/`alloc`), spawn-failure safe, configurable via `set_max_threads` and cleanly joinable via `shutdown_pool` |
-| Zen 4 CTR throughput (1T / 16T) | `253.74 MiB/s` (1T `avx512_gfni`, 64 KiB) -> **`1,990.65 MiB/s`** (16T `avx512_gfni`, 4 MiB, `8.10x` over 1T) |
-| Zen 4 SIV-256 throughput (1T / 16T) | `118.11 / 119.10 MiB/s` (1T `avx512_gfni`, 64 KiB) -> **`690.34 / 710.66 MiB/s`** (16T `avx512_gfni`, 4 MiB, `5.92x` over 1T) |
-| Zen 4 Wide-256 throughput (1T / 16T) | `54.79 / 52.41 MiB/s` (1T `avx512_gfni`, 4 KiB) -> **`460.52 / 423.58 MiB/s`** (16T `avx512_gfni`, 256x4 KiB batch) |
-| Optional GPU compute (`aether256-gpu`) | Strictly optional vendor-neutral `wgpu`/WGSL (Vulkan, DX12, Metal) with offset-safe CPU fallback (`AetherHybridEngine`, 16 MiB crossover) and best-effort synchronous VRAM clear; RX 7900 XTX Vulkan: **`22.00 GiB/s`** VRAM-only CTR (`12.90x`), **`1,000.69 / 1,153.01 MiB/s`** E2E 64 MiB SIV-256 (`1.38x / 1.62x` vs 16T CPU) |
-| Constant-time verification | Canonical `dudect` (`N=100,096`/class, L2-resident): `40/40` core (`max|t| = 1.51`) + `36/36` expanded multi-mode (`ct_eq`, decrypt, SIV reject, Wide-256, GFNI, `max|t| = 2.15 < 4.5`) `PASS` |
-| Forensic assurance (`forensic_suite.py`) | **9/9 pillars `PASS` (5-state CI taxonomy: `PASS`/`SKIP`/`WARN`/`FAIL`/`ERROR`)**: 256x256 SAC (`max|z| <= 4.81`), sampled BIC (4,096 pooled output pairs), 1-nibble integral (`R=1..8`) and 24-pair weak-key probes, NIST SP 800-22-based statistical test subset (1 MiB/stream, 128 KiB sub-windows; sanity check only, not cryptanalysis), strict per-symbol x86-64 disassembly contracts (`8/8` verified; does not replace memory-address taint analysis), 39/39 C99 FFI canary checks, unified live GPU fault injection + Vulkan/DX12 multi-API parity (`25/25` Rust tests), 0 `clippy -D warnings` lints, and `2/2` Miri `-Zmiri-tree-borrows` (`state.rs`, `parallel.rs`) `PASS` |
+| Zen 4 CTR throughput (1T / 16T) | `422.34 MiB/s` (1T `avx512_gfni`, 64 KiB, `9.48 cyc/B`; `450.62 MiB/s` 1T 4 MiB) -> **`3,415.34 MiB/s`** (16T `avx512_gfni`, 4 MiB) |
+| Zen 4 SIV-256 throughput (1T / 16T) | `210.87 / 214.22 MiB/s` (1T `avx512_gfni`, 64 KiB) -> **`1,096.52 / 1,118.92 MiB/s`** (16T `avx512_gfni`, 4 MiB) |
+| Zen 4 Wide-256 throughput (1T / 16T) | `76.37 / 77.13 MiB/s` (1T `avx512_gfni`, 4 KiB) -> **`594.69 / 675.13 MiB/s`** (16T `avx512_gfni`, 256x4 KiB batch) |
+| Optional GPU compute (`aether256-gpu`) | Strictly optional vendor-neutral `wgpu`/WGSL (Vulkan, DX12, Metal) with offset-safe CPU fallback (`AetherHybridEngine`, 16 MiB crossover) and best-effort synchronous VRAM clear; RX 7900 XTX Vulkan: **`22.00 GiB/s`** VRAM-only CTR, **`1,000.69 / 1,153.01 MiB/s`** E2E 64 MiB SIV-256 |
+| Constant-time verification | Canonical `dudect` (`N=100,096`/class, L2-resident): `48/48` core (including 8x and 16x `avx512_gfni`) + `40/40` expanded multi-mode (`ct_eq`, decrypt, SIV reject, Wide-256, 8x/16x GFNI `0x00 vs 0xFF`, all `|t| < 4.5`) `PASS` |
+| Forensic assurance (`forensic_suite.py`) | **9/9 pillars `PASS` (5-state CI taxonomy: `PASS`/`SKIP`/`WARN`/`FAIL`/`ERROR`)**: 256x256 SAC (`max|z| <= 4.81`), sampled BIC (4,096 pooled output pairs), 1-nibble integral (`R=1..8`) and 24-pair weak-key probes, NIST SP 800-22-based statistical test subset (1 MiB/stream, 128 KiB sub-windows; sanity check only, not cryptanalysis), strict per-symbol x86-64 disassembly contracts (`11/11` verified including outlined 8x/16x GFNI bodies), 39/39 C99 FFI canary checks, unified live GPU fault injection + Vulkan/DX12 multi-API parity, 0 `clippy -D warnings` lints, and `2/2` Miri `-Zmiri-tree-borrows` (`state.rs`, `parallel.rs`) `PASS` |
+| Red-team cryptanalysis ([REDTEAM_REPORT.md](REDTEAM_REPORT.md)) | **5/5 offensive pillars `PASS`** (`redteam_cryptanalysis.py` + `redteam_audit`): coupled TK2 MILP (`R=6 combined dual_lb=86`, `>= 516` S-boxes over 36R), `0/65` subspaces and `0/510` nonlinear invariants preserved by `MixX`, longest impossible differential `R=6` (30R margin), 2-round slide `rank(L^2 - I) = 256/256`, real boomerang/integral/last-round key-recovery breaking `R=2..4` and collapsing at `R=5`, and `0` mode breaks on `Aether-Wide-256` and `Aether-SIV-256` |
 
 ## Installation and quickstart
 
@@ -115,35 +116,39 @@ cargo check --no-default-features --features alloc
 cargo test --workspace
 cargo test --workspace --release
 
-# Build release DLL/staticlib and run Zen 4 benchmarks + 40-stat dudect audit
+# Build release DLL/staticlib and run Zen 4 benchmarks + 48-stat dudect audit
 cargo build --release
 cargo run --release --bin bench_and_dudect
+cargo run --release --bin redteam_audit
 
 # Optional: test and benchmark vendor-neutral GPU compute crate (Vulkan / DX12 / Metal)
 cargo test -p aether256-gpu --release
 cargo run --release -p aether256-gpu --bin bench_gpu
 
-# Run Python reference, C-FFI cross-verification, and the forensic assurance suite (+ decision self-test)
+# Run Python reference, C-FFI cross-verification, forensic assurance, and red-team suites
 Set-Location ..
 python verify_core.py
 python verify_ffi.py
 python forensic_suite.py --self-test
 python forensic_suite.py
+python redteam_cryptanalysis.py
 ```
 
 ## Architecture
 
-Aether-256 packs 64 `GF(2^4)` nibbles into four 64-bit bit-planes `[r3, r2, r1, r0]` so all 64 S-boxes execute in parallel without lookup tables. On `x86_64`, `resolve_backend(Backend::Auto)` selects the fastest verified backend (`avx512_gfni` -> `avx512` -> `avx2` -> `scalar`) via a sealed `ResolvedBackend` token. The `avx512_gfni` kernel uses `vgf2p8affineqb` to collapse `mul7` in the tweak step from 22 instructions to 4 and `ShiftZ` from 19 instructions to 6 while hoisting all constants into ZMM registers.
+Aether-256 packs 64 `GF(2^4)` nibbles into four 64-bit bit-planes `[r3, r2, r1, r0]` so all 64 S-boxes execute in parallel without lookup tables. On `x86_64`, `resolve_backend(Backend::Auto)` selects the fastest verified backend (`avx512_gfni` -> `avx512` -> `avx2` -> `scalar`) via a sealed `ResolvedBackend` token. The `avx512_gfni` kernel combines merge-masked `vgf2p8affineqb` (`ShiftZ` in 3 ops/plane and `mul7` in 4 ops), `avx512vbmi2` `vpshldw` 16-bit rotations (`ShiftY` in 3 ops/plane, `permute_word` in 9 ops/plane), masked 32-bit tweak injection, pure AVX-512 pack/unpack, and 2-way interleaved 16-block CTR/TDM pipelines.
 
 ```text
 Aether/
 |-- README.md                       Project overview and quickstart
 |-- CHANGELOG.md                    Keep a Changelog 1.1.0 release history
 |-- LICENSE                         Apache-2.0 license
+|-- REDTEAM_REPORT.md               Offensive red-team cryptanalysis and mode-breaking report
 |-- aether256.py                    Frozen Aether-256 v0.5 Python reference and 3D oracle
 |-- verify_core.py                  Algebraic, structural, diffusion, and test-vector suite
 |-- verify_ffi.py                   Python <-> Rust C-ABI FFI cross-verification
-|-- forensic_suite.py               8-pillar forensic adversarial assurance orchestrator
+|-- forensic_suite.py               9-pillar forensic adversarial assurance orchestrator
+|-- redteam_cryptanalysis.py        Offensive TK2 MILP, subspace, impossible-diff, and slide suite
 |-- milp_analysis.py                HiGHS SK/TK1 MILP active S-box bounds
 |-- p0_analysis.py                  Coupled RK/RT and bit-level DDT MILP studies
 |-- p1_analysis.py                  2R-BCT, division property, and bit-level LAT studies
@@ -153,7 +158,7 @@ Aether/
 |-- AETHER256_V04_1_REPORT.md       v0.4.1 multi-nibble BCT and parity MILP report
 |-- AETHER256_V05_REPORT.md         v0.5 spec freeze, Rust SIMD, and dudect report
 |-- aether256-rs/                   Zero-dependency Rust workspace + optional GPU crate
-|   |-- Cargo.toml                  Root no_std library crate (aether256 v0.9.3)
+|   |-- Cargo.toml                  Root no_std library crate (aether256 v0.9.4)
 |   |-- include/aether256.h         C99 FFI header and memory contracts
 |   |-- src/
 |   |   |-- lib.rs                  Crate exports and no_std/alloc feature gates
@@ -162,11 +167,12 @@ Aether/
 |   |   |-- scalar.rs               Constant-time scalar core and key schedule
 |   |   |-- simd_avx2.rs            4-way horizontal AVX2 kernel
 |   |   |-- simd_avx512.rs          8-way horizontal AVX-512 kernel
-|   |   |-- simd_avx512_gfni.rs     8-way horizontal AVX-512 + GFNI kernel
+|   |   |-- simd_avx512_gfni.rs     8x/16x horizontal AVX-512 + GFNI + VBMI2 kernel
 |   |   |-- siv.rs                  Parallel Aether-SIV-256 one-shot + streaming AEAD
 |   |   |-- wide.rs                 Length-preserving HCTR2-style Aether-Wide-256 STPRP
-|   |   |-- bin/bench_and_dudect.rs Zen 4 throughput benchmarks and dudect audit
-|   |   |-- bin/forensic_audit.rs   256x256 SAC/BIC, weak-key probes, and multi-mode dudect
+|   |   |-- bin/bench_and_dudect.rs Zen 4 throughput benchmarks and 48-stat dudect audit
+|   |   |-- bin/forensic_audit.rs   256x256 SAC/BIC, weak-key probes, and 40-stat dudect
+|   |   |-- bin/redteam_audit.rs    Native Rust red-team attack simulations (Sims 1-6)
 |   |-- tests/cross_verify.rs       Cross-backend parity, SIV sweep, and vector tests
 |   |-- tests/forensic_wycheproof.rs Wycheproof protocol, zeroization, and pool chaos suite
 |   |-- aether256-ffi/              Zero-dependency C99 cdylib + staticlib wrapper crate
